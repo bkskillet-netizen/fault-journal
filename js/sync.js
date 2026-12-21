@@ -99,7 +99,9 @@
       sent: lastSent,
       recv: lastRecv,
       pending: pendingCount(),
-      cursor: (typeof st.cursor === 'number') ? st.cursor : null
+      cursor: (typeof st.cursor === 'number') ? st.cursor : null,
+      role: st.role || '',
+      name: st.name || ''
     };
   }
 
@@ -244,6 +246,30 @@
     return applied;
   }
 
+  /* Отклонённые сервером изменения (недостаточно прав ключа): возвращаем локальную
+     копию к серверному состоянию (или удаляем, если серверной записи нет). */
+  async function applyRejected(list) {
+    if (!Array.isArray(list) || !list.length) return 0;
+    let n = 0;
+    for (const rej of list) {
+      if (!rej || STORES.indexOf(rej.store) === -1 || rej.id == null) continue;
+      if (rej.row && rej.row.id != null) {
+        const raw = await DB.getAllRaw(rej.store);
+        const local = raw.find((x) => x.id === rej.id) || null;
+        const obj = stripForStore(rej.store, rej.row);
+        if (rej.store === 'records' && local && (!obj.photos || !obj.photos.length)
+          && local.photos && local.photos.length) {
+          obj.photos = local.photos;
+        }
+        await DB.putRaw(rej.store, obj);
+      } else {
+        await DB.delRaw(rej.store, rej.id);
+      }
+      n++;
+    }
+    return n;
+  }
+
   /* Очистка «грязных» id, которые реально ушли (объект не изменился, пока шёл запрос) */
   async function clearPushed(snapshots) {
     for (const store of STORES) {
@@ -277,6 +303,8 @@
 
     /* 3. Применяем данные таблицы (побеждает более поздний updatedAt) */
     const recv0 = await applyRemote(remoteAll);
+    let rejected = await applyRejected(resp.rejected);
+    let keyInfo = { role: resp.role || '', name: resp.name || '' };
 
     /* 4. Собираем локальные объекты, которых нет в таблице или которые новее */
     const remoteMap = {};
@@ -310,12 +338,15 @@
       const resp2 = await requestJson(cfg.url, { v: 1, code: cfg.code, since: cursor, changes: changes });
       if (!resp2 || !resp2.ok) throw serverError(resp2);
       recv += await applyRemote(resp2.changes || {});
+      rejected += await applyRejected(resp2.rejected);
+      if (resp2.role) keyInfo = { role: resp2.role, name: resp2.name || '' };
       cursor = Math.max(0, (Number(resp2.serverTime) || Date.now()) - OVERLAP_MS);
     }
 
     DB.clearDirtyAll();
-    writeState({ cursor: cursor, lastAt: Date.now(), sent: sent, recv: recv, lastError: '' });
-    return { sent: sent, recv: recv, applied: recv };
+    writeState({ cursor: cursor, lastAt: Date.now(), sent: sent, recv: recv, lastError: '',
+      role: keyInfo.role, name: keyInfo.name });
+    return { sent: sent, recv: recv, rejected: rejected, applied: recv + rejected };
   }
 
   /* ---------- Обычная синхронизация (по курсору) ---------- */
@@ -346,9 +377,12 @@
 
     await clearPushed(snapshots);
     const recv = await applyRemote(resp.changes || {});
+    const rejected = await applyRejected(resp.rejected);
     const cursor = Math.max(0, (Number(resp.serverTime) || Date.now()) - OVERLAP_MS);
-    writeState({ cursor: cursor, lastAt: Date.now(), sent: sent, recv: recv, lastError: '' });
-    return { sent: sent, recv: recv, applied: recv };
+    const prev = readState();
+    writeState({ cursor: cursor, lastAt: Date.now(), sent: sent, recv: recv, lastError: '',
+      role: resp.role || prev.role || '', name: resp.name || prev.name || '' });
+    return { sent: sent, recv: recv, rejected: rejected, applied: recv + rejected };
   }
 
   /* ---------- Запуск синхронизации ---------- */

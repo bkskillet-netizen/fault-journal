@@ -409,6 +409,21 @@
     el.innerHTML = list.map(recordCardHtml).join('');
   }
 
+  /* ---------- Определение платформы / возможностей ---------- */
+  function isIOS() {
+    const ua = navigator.userAgent || '';
+    if (/iPad|iPhone|iPod/.test(ua)) return true;
+    return navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1; // iPadOS «как Mac»
+  }
+
+  /* Web Speech API на iPhone/iPad ненадёжен и роняет страницу — там диктуем
+     через кнопку микрофона на клавиатуре iOS (она есть у любого поля ввода) */
+  function speechSupported() {
+    if (!(window.SpeechRecognition || window.webkitSpeechRecognition)) return false;
+    if (isIOS()) return false;
+    return true;
+  }
+
   /* ---------- Новая запись ---------- */
   function newAddState() {
     let author = '';
@@ -423,15 +438,72 @@
 
   function ensureAddState(query) {
     if (!ui.add) ui.add = newAddState();
-    const cabId = query && query.get ? query.get('cab') : null;
-    if (cabId) {
-      const c = state.cabinets.find((x) => x.id === cabId);
+    const cabRef = query && query.get ? query.get('cab') : null;
+    if (cabRef) {
+      const c = findCabinetByRef(cabRef);
       if (c) {
         ui.add.sectionId = c.sectionId || '';
         ui.add.cabinetId = c.id;
         ui.add.location = c.location || '';
       }
     }
+  }
+
+  /* Поиск шкафа по ссылке из QR / коду с наклейки: id, токен FJ-XXXXXXXX или обозначение */
+  function findCabinetByRef(ref) {
+    if (ref == null) return null;
+    const s = String(ref).trim();
+    if (!s) return null;
+    let c = state.cabinets.find((x) => x.id === s);
+    if (c) return c;
+    const up = s.toUpperCase();
+    c = state.cabinets.find((x) => x.qrToken && String(x.qrToken).toUpperCase() === up);
+    if (c) return c;
+    c = state.cabinets.find((x) => x.code && String(x.code).toUpperCase() === up);
+    return c || null;
+  }
+
+  /* Распознанный QR может быть токеном, обозначением шкафа или ссылкой вида
+     https://…/#/add?cab=FJ-XXXXXXXX — токен ищем и внутри строки */
+  function findCabinetByScan(raw) {
+    const s = String(raw || '').trim();
+    if (!s) return null;
+    const direct = findCabinetByRef(s);
+    if (direct) return direct;
+    const up = s.toUpperCase();
+    for (let i = 0; i < state.cabinets.length; i++) {
+      const t = state.cabinets[i].qrToken;
+      if (t && up.indexOf(String(t).toUpperCase()) !== -1) return state.cabinets[i];
+    }
+    return null;
+  }
+
+  /* Применить найденный шкаф: в открытой форме записи — подставить, иначе открыть форму */
+  function pickScannedCabinet(cab) {
+    if (!cab) return;
+    toast('Шкаф: ' + cab.code);
+    if (document.getElementById('add-form') && ui.add) {
+      ui.add.sectionId = cab.sectionId || '';
+      ui.add.cabinetId = cab.id;
+      ui.add.location = cab.location || '';
+      renderAdd(new URLSearchParams());
+    } else {
+      window.location.hash = '#/add?cab=' + encodeURIComponent(cab.id);
+    }
+  }
+
+  /* Содержимое QR-наклейки: ссылка, открывающая форму записи для шкафа
+     (камера iPhone/Android распознаёт её и открывает приложение), а если
+     приложение открыто не по http(s) или ссылка длинная — просто токен */
+  function cabinetQrText(cab) {
+    const token = cab.qrToken || cab.code || '';
+    try {
+      if (location.protocol === 'http:' || location.protocol === 'https:') {
+        const url = location.origin + location.pathname + '#/add?cab=' + encodeURIComponent(token);
+        if (url.length <= 100) return url;
+      }
+    } catch (e) { /* ignore */ }
+    return token;
   }
 
   function segBtn(kind, value, label, current, extra) {
@@ -479,7 +551,7 @@
       .concat([`<option value="__new"${a.cabinetId === '__new' ? ' selected' : ''}>+ Новый шкаф…</option>`])
       .join('');
 
-    const speechOK = !!(window.SpeechRecognition || window.webkitSpeechRecognition);
+    const speechOK = speechSupported();
     const photoThumbs = a.photos.map((src, i) => `
       <div class="photo-thumb">
         <img src="${src}" alt="Фото ${i + 1}" data-lightbox="${i}">
@@ -559,7 +631,8 @@
             <span>Неисправность — что случилось${descRequired ? ' *' : ''}</span>
             <textarea id="a-desc" placeholder="Что произошло, что видно, какие автоматы сработали…">${esc(a.description)}</textarea>
           </label>
-          ${speechOK ? `<button type="button" class="btn btn-sm" id="a-voice">${ic('mic')}Продиктовать описание</button>` : ''}
+          ${speechOK ? `<button type="button" class="btn btn-sm" id="a-voice">${ic('mic')}Продиктовать описание</button>`
+            : (isIOS() ? '<div class="hint">На iPhone текст можно надиктовать кнопкой микрофона на клавиатуре.</div>' : '')}
           ${withSolution ? `
           <label class="field">
             <span>Что сделано, чтобы заработало</span>
@@ -668,37 +741,39 @@
     if (voiceBtn) {
       let rec = null;
       voiceBtn.addEventListener('click', () => {
-        const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
-        if (!SR) return;
-        if (rec) {
-          try { rec.stop(); } catch (err) { /* ignore */ }
-          return;
-        }
-        rec = new SR();
-        rec.lang = 'ru-RU';
-        rec.interimResults = false;
-        rec.maxAlternatives = 1;
-        voiceBtn.innerHTML = ic('mic') + 'Остановить диктовку';
-        rec.onresult = (ev) => {
-          let text = '';
-          for (let i = 0; i < ev.results.length; i++) {
-            text += (i ? ' ' : '') + ev.results[i][0].transcript;
-          }
-          a.description = (a.description ? a.description + ' ' : '') + text;
-          const ta = byId('a-desc');
-          if (ta) ta.value = a.description;
-        };
-        rec.onerror = () => { toast('Не удалось распознать речь'); };
-        rec.onend = () => {
-          rec = null;
-          const b = byId('a-voice');
-          if (b) b.innerHTML = ic('mic') + 'Продиктовать описание';
-        };
         try {
+          const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+          if (!SR) return;
+          if (rec) {
+            try { rec.stop(); } catch (err) { /* ignore */ }
+            return;
+          }
+          rec = new SR();
+          rec.lang = 'ru-RU';
+          rec.interimResults = false;
+          rec.maxAlternatives = 1;
+          voiceBtn.innerHTML = ic('mic') + 'Остановить диктовку';
+          rec.onresult = (ev) => {
+            try {
+              let text = '';
+              for (let i = 0; i < ev.results.length; i++) {
+                text += (i ? ' ' : '') + ev.results[i][0].transcript;
+              }
+              a.description = (a.description ? a.description + ' ' : '') + text;
+              const ta = byId('a-desc');
+              if (ta) ta.value = a.description;
+            } catch (e) { /* ignore */ }
+          };
+          rec.onerror = () => { toast('Не удалось распознать речь'); };
+          rec.onend = () => {
+            rec = null;
+            const b = byId('a-voice');
+            if (b) b.innerHTML = ic('mic') + 'Продиктовать описание';
+          };
           rec.start();
         } catch (err) {
           rec = null;
-          voiceBtn.innerHTML = ic('mic') + 'Продиктовать описание';
+          try { voiceBtn.innerHTML = ic('mic') + 'Продиктовать описание'; } catch (e) { /* ignore */ }
           toast('Не удалось запустить диктовку');
         }
       });
@@ -1322,6 +1397,7 @@
           <div class="section-title">QR-наклейка на шкаф</div>
           <canvas id="qr-canvas"></canvas>
           <div class="qr-token">${esc(c.qrToken || '')}</div>
+          <div class="hint qr-hint">Наведите камеру iPhone/Android на QR — откроется форма записи для этого шкафа. В приложении «По QR» код можно ввести вручную.</div>
           <div class="${isAdmin() ? 'row-2' : ''}">
             <button type="button" class="btn btn-sm${isAdmin() ? '' : ' btn-block'}" id="qr-print" title="Печать наклейки">${ic('printer')}Печать</button>
             ${isAdmin() ? `<button type="button" class="btn btn-sm" id="cab-edit-toggle">${ic('pencil')}Изменить</button>` : ''}
@@ -1348,7 +1424,7 @@
 
     const canvas = document.getElementById('qr-canvas');
     try {
-      FJQR.toCanvas(canvas, c.qrToken || c.code, { quiet: 4, scale: 8 });
+      FJQR.toCanvas(canvas, cabinetQrText(c), { quiet: 4, scale: 8 });
     } catch (err) {
       console.warn('QR:', err);
     }
@@ -1396,6 +1472,7 @@
         <div class="p-sec">${esc(section ? section.name : '')}</div>
         <div class="p-loc">${esc(cabinet.location)}</div>
         <div class="p-token">${esc(cabinet.qrToken || '')}</div>
+        <div class="p-hint">Наведите камеру телефона на QR — откроется форма записи для этого шкафа.</div>
       </div>`;
     window.print();
   }
@@ -1462,8 +1539,17 @@
     let s = st.lastAt
       ? 'Синхронизировано: ' + fmtDateTime(st.lastAt) + ' · отправлено ' + st.sent + ', получено ' + st.recv
       : 'Ещё не синхронизировано';
+    const rl = syncRoleLabel(st.role);
+    if (rl) s += ' · ключ: ' + rl + (st.name && st.name !== rl ? ' — ' + st.name : '');
     if (st.pending) s += ' · ждут отправки: ' + st.pending;
     return s;
+  }
+
+  function syncRoleLabel(role) {
+    if (role === 'admin') return 'Администратор';
+    if (role === 'executor') return 'Исполнитель';
+    if (role === 'operator') return 'Мастер цеха';
+    return '';
   }
 
   function syncCardHtml() {
@@ -1484,7 +1570,7 @@
           </label>
           <button type="button" class="btn btn-primary" id="btn-sync-save">${ic('save')}Сохранить настройки</button>` : ''}
           <button type="button" class="btn" id="btn-sync-now"${st.configured ? '' : ' disabled'}>${ic('refresh')}Синхронизировать сейчас</button>
-          <div class="hint">Общая база хранится в вашей Google Таблице, устройства обмениваются изменениями через неё. Фото остаются на устройстве, где сделаны.</div>
+          <div class="hint">Общая база хранится в вашей Google Таблице. Права устройства определяет его ключ: ключи ролей — на листе _keys таблицы (admin / executor / operator). Фото остаются на устройстве, где сделаны.</div>
         </div>`;
   }
 
@@ -1493,7 +1579,11 @@
     if (!Sync.isConfigured()) { toast('Сначала укажите адрес и код синхронизации'); return; }
     try {
       const res = await Sync.syncNow();
-      toast('Синхронизировано: отправлено ' + res.sent + ', получено ' + res.recv);
+      if (res.rejected) {
+        toast('Синхронизировано, но отклонено изменений: ' + res.rejected + ' — недостаточно прав ключа');
+      } else {
+        toast('Синхронизировано: отправлено ' + res.sent + ', получено ' + res.recv);
+      }
     } catch (err) {
       toast('Синхронизация: ' + ((err && err.message) ? err.message : 'ошибка'));
     }
@@ -1698,11 +1788,14 @@
     document.getElementById('lightbox-img').src = '';
   }
 
-  /* ---------- Сканер QR (BarcodeDetector) ---------- */
+  /* ---------- Сканер QR ----------
+     Где есть BarcodeDetector (Chrome/Android и др.) — живая камера.
+     Где его нет (iPhone/Safari) — окно с ручным вводом кода с наклейки и подсказкой
+     отсканировать наклейку камерой телефона (она откроет ссылку из QR). */
   async function startScan() {
     if (scanStopper) { scanStopper(); scanStopper = null; }
-    if (!('BarcodeDetector' in window)) {
-      toast('Сканер QR не поддерживается этим браузером — выберите шкаф вручную');
+    if (typeof window.BarcodeDetector !== 'function') {
+      openQrManualSheet();
       return;
     }
     let detector;
@@ -1746,28 +1839,53 @@
         const codes = await detector.detect(video);
         if (codes && codes.length) {
           const raw = String(codes[0].rawValue || '').trim();
-          let cab = state.cabinets.find((c) => c.qrToken === raw || c.code === raw);
-          if (!cab) cab = state.cabinets.find((c) => c.qrToken && raw.indexOf(c.qrToken) !== -1);
+          const cab = findCabinetByScan(raw);
           stop();
-          if (cab) {
-            toast('Шкаф: ' + cab.code);
-            if (document.getElementById('add-form') && ui.add) {
-              ui.add.sectionId = cab.sectionId || '';
-              ui.add.cabinetId = cab.id;
-              ui.add.location = cab.location || '';
-              renderAdd(new URLSearchParams());
-            } else {
-              window.location.hash = '#/add?cab=' + cab.id;
-            }
-          } else {
-            toast('Шкаф не найден: ' + raw.slice(0, 40));
-          }
+          if (cab) pickScannedCabinet(cab);
+          else toast('Шкаф не найден: ' + raw.slice(0, 40));
           return;
         }
       } catch (err) { /* кадр не распознан — пробуем снова */ }
       setTimeout(tick, 250);
     };
     tick();
+  }
+
+  /* ---------- Ручной ввод кода наклейки (для браузеров без BarcodeDetector, напр. iPhone) ---------- */
+  function closeQrManualSheet() {
+    const ov = document.getElementById('qrman-overlay');
+    if (ov) ov.classList.remove('open');
+  }
+
+  function openQrManualSheet() {
+    const ov = document.getElementById('qrman-overlay');
+    const sheet = document.getElementById('qrman-sheet');
+    if (!ov || !sheet) return;
+    sheet.innerHTML = `
+      <div class="sheet-title">${ic('qr', 'ic-sm')}Поиск шкафа по QR</div>
+      <div class="sheet-sub">Наведите камеру телефона (приложение «Камера») на QR-код наклейки и нажмите появившееся уведомление — откроется форма записи для этого шкафа. Или введите код с наклейки вручную:</div>
+      <div class="form-grid">
+        <label class="field"><span>Код с наклейки</span>
+          <input id="qrman-input" type="text" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="FJ-XXXXXXXX"></label>
+      </div>
+      <div class="sheet-error" id="qrman-error"></div>
+      <button type="button" class="btn btn-primary btn-block" id="qrman-ok">${ic('search')}Найти шкаф</button>
+      <button type="button" class="btn btn-ghost btn-block" id="qrman-cancel">Отмена</button>`;
+    ov.classList.add('open');
+    const inp = document.getElementById('qrman-input');
+    setTimeout(() => { try { inp.focus(); } catch (e) { /* ignore */ } }, 60);
+    const submit = () => {
+      const raw = (inp.value || '').trim();
+      const errEl = document.getElementById('qrman-error');
+      if (!raw) { if (errEl) errEl.textContent = 'Введите код с наклейки'; return; }
+      const cab = findCabinetByScan(raw);
+      if (!cab) { if (errEl) errEl.textContent = 'Шкаф с таким кодом не найден'; return; }
+      closeQrManualSheet();
+      pickScannedCabinet(cab);
+    };
+    document.getElementById('qrman-ok').addEventListener('click', submit);
+    document.getElementById('qrman-cancel').addEventListener('click', closeQrManualSheet);
+    inp.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); submit(); } });
   }
 
   /* ---------- Инициализация ---------- */
@@ -1806,6 +1924,11 @@
     document.getElementById('theme-toggle').addEventListener('click', toggleTheme);
     document.getElementById('scan-close').addEventListener('click', () => {
       if (scanStopper) scanStopper();
+    });
+    const scanManual = document.getElementById('scan-manual');
+    if (scanManual) scanManual.addEventListener('click', () => {
+      if (scanStopper) scanStopper();
+      openQrManualSheet();
     });
     document.getElementById('lightbox').addEventListener('click', closeLightbox);
 

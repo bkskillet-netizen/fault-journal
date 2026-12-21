@@ -1,5 +1,5 @@
 /* Service worker: офлайн-кэш приложения (cache-first + фоновое обновление) */
-const CACHE = 'fj-cache-v5';
+const CACHE = 'fj-cache-v6';
 const ASSETS = [
   './',
   './index.html',

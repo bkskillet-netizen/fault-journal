@@ -36,9 +36,12 @@
       W.confirm = function (m) { log('CONFIRM: ' + String(m).replace(/\n/g, ' | ')); return true; };
       log('1. app init OK');
 
-      // 2. Первый запуск: выбор роли обязателен
+      // 2. Первый запуск: экран «Подключение к журналу» → «Работать без синхронизации» → выбор роли
+      await waitFor(function () { return D.getElementById('conn-overlay').classList.contains('open') && D.getElementById('cn-local'); }, 5000, 'connect sheet');
+      log('2. onboarding connect sheet shown: OK');
+      D.getElementById('cn-local').click();
       await waitFor(function () { return D.getElementById('role-overlay').classList.contains('open'); }, 5000, 'role sheet');
-      log('2. onboarding role sheet shown: OK');
+      log('2b. local mode: role sheet shown: OK');
 
       // 3. Роль «Мастер цеха»
       D.querySelector('[data-role-opt="operator"]').click();

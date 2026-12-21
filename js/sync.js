@@ -31,11 +31,21 @@
     bad_request: 'Ошибка запроса',
     busy: 'Таблица занята, повторите позже',
     internal: 'Ошибка на стороне Google',
-    not_configured: 'Скрипт не настроен: запустите функцию setup() в Google Apps Script'
+    not_configured: 'Скрипт не настроен: запустите функцию setup() в Google Apps Script',
+    forbidden: 'Недостаточно прав для этого действия',
+    device_blocked: 'Устройство отключено администратором',
+    device_not_found: 'Устройство не найдено в таблице'
   };
+
+  /* Идентификатор устройства и профиль (те же ключи localStorage, что читает app.js) */
+  const LS_DEVICE = 'fj_device_id';
+  const LS_PROFILE = 'fj_profile';
+  const APP_VERSION = '1.0';
+  const ROLE_TITLE = { admin: 'Администратор', executor: 'Исполнитель', operator: 'Мастер цеха' };
 
   const statusListeners = [];
   const dataListeners = [];
+  const noticeListeners = [];
   let phase = 'idle';   // idle | syncing | ok | error
   let lastError = '';
   let lastSent = 0;
@@ -65,9 +75,57 @@
     emitStatus();
   }
 
+  function clearConfig() {
+    try { localStorage.removeItem(LS_URL); localStorage.removeItem(LS_CODE); } catch (e) { /* ignore */ }
+    emitStatus();
+  }
+
   function isConfigured() {
     const c = getConfig();
     return !!(c.url && c.code);
+  }
+
+  /* ---------- Устройство и профиль ---------- */
+  function getDeviceId() {
+    let id = lsGet(LS_DEVICE);
+    if (!id) {
+      id = 'd' + Date.now().toString(36) + Math.random().toString(36).slice(2, 10);
+      lsSet(LS_DEVICE, id);
+    }
+    return id;
+  }
+
+  function readProfile() {
+    try {
+      const p = JSON.parse(lsGet(LS_PROFILE) || '{}');
+      return p && typeof p === 'object' ? p : {};
+    } catch (e) {
+      return {};
+    }
+  }
+
+  function detectPlatform() {
+    try {
+      const ua = (global.navigator && global.navigator.userAgent) || '';
+      if (/iPad|iPhone|iPod/.test(ua)
+        || (global.navigator.platform === 'MacIntel' && global.navigator.maxTouchPoints > 1)) return 'iOS';
+      if (/Android/i.test(ua)) return 'Android';
+      if (/Windows/i.test(ua)) return 'Windows';
+      if (/Mac/i.test(ua)) return 'macOS';
+      if (/Linux/i.test(ua)) return 'Linux';
+    } catch (e) { /* ignore */ }
+    return 'web';
+  }
+
+  function clientInfo() {
+    const prof = readProfile();
+    return {
+      id: getDeviceId(),
+      name: String(prof.name || ''),
+      section: String(prof.sectionName || ''),
+      platform: detectPlatform(),
+      appVersion: APP_VERSION
+    };
   }
 
   /* ---------- Состояние (курсор, время последней синхронизации) ---------- */
@@ -116,6 +174,27 @@
 
   function onData(fn) {
     if (typeof fn === 'function') dataListeners.push(fn);
+  }
+
+  function onNotice(fn) {
+    if (typeof fn === 'function') noticeListeners.push(fn);
+  }
+
+  function emitNotice(text) {
+    noticeListeners.forEach((fn) => { try { fn(text); } catch (e) { /* ignore */ } });
+  }
+
+  /* Сервер прислал новый личный ключ (администратор сменил роль устройства).
+     Сохраняем ключ и возвращаем новую роль (или null). */
+  function applyNewKey(resp) {
+    if (!resp || !resp.newKey) return null;
+    if (String(resp.newKey) === getConfig().code) return null;
+    lsSet(LS_CODE, String(resp.newKey));
+    const newRole = resp.newRole || '';
+    if (newRole) {
+      emitNotice('Администратор изменил роль: ' + (ROLE_TITLE[newRole] || newRole));
+    }
+    return newRole || null;
   }
 
   async function fireDataChanged() {
@@ -289,8 +368,10 @@
   /* ---------- Первая синхронизация ---------- */
   async function firstSync(cfg) {
     /* 1. Забираем всё, что есть в таблице */
-    const resp = await requestJson(cfg.url, { v: 1, code: cfg.code, since: null, changes: null });
+    const resp = await requestJson(cfg.url, { v: 1, code: cfg.code, since: null, changes: null, client: clientInfo() });
     if (!resp || !resp.ok) throw serverError(resp);
+    const newRole0 = applyNewKey(resp);
+    cfg.code = getConfig().code;
     const remoteAll = resp.changes || {};
 
     /* 2. Демо-данные в таблицу не нужны — убираем их с устройства */
@@ -304,7 +385,7 @@
     /* 3. Применяем данные таблицы (побеждает более поздний updatedAt) */
     const recv0 = await applyRemote(remoteAll);
     let rejected = await applyRejected(resp.rejected);
-    let keyInfo = { role: resp.role || '', name: resp.name || '' };
+    let keyInfo = { role: newRole0 || resp.role || '', name: resp.name || '' };
 
     /* 4. Собираем локальные объекты, которых нет в таблице или которые новее */
     const remoteMap = {};
@@ -335,11 +416,12 @@
 
     /* 5. Отправляем своё и заодно забираем изменения, появившиеся за время запроса */
     if (sent > 0) {
-      const resp2 = await requestJson(cfg.url, { v: 1, code: cfg.code, since: cursor, changes: changes });
+      const resp2 = await requestJson(cfg.url, { v: 1, code: cfg.code, since: cursor, changes: changes, client: clientInfo() });
       if (!resp2 || !resp2.ok) throw serverError(resp2);
       recv += await applyRemote(resp2.changes || {});
       rejected += await applyRejected(resp2.rejected);
-      if (resp2.role) keyInfo = { role: resp2.role, name: resp2.name || '' };
+      const newRole2 = applyNewKey(resp2);
+      if (resp2.role) keyInfo = { role: newRole2 || resp2.role, name: resp2.name || '' };
       cursor = Math.max(0, (Number(resp2.serverTime) || Date.now()) - OVERLAP_MS);
     }
 
@@ -372,18 +454,36 @@
       }
     }
 
-    const resp = await requestJson(cfg.url, { v: 1, code: cfg.code, since: since, changes: changes });
+    const resp = await requestJson(cfg.url, { v: 1, code: cfg.code, since: since, changes: changes, client: clientInfo() });
     if (!resp || !resp.ok) throw serverError(resp);
 
     await clearPushed(snapshots);
     const recv = await applyRemote(resp.changes || {});
     const rejected = await applyRejected(resp.rejected);
+    const newRole = applyNewKey(resp);
     const cursor = Math.max(0, (Number(resp.serverTime) || Date.now()) - OVERLAP_MS);
     const prev = readState();
     writeState({ cursor: cursor, lastAt: Date.now(), sent: sent, recv: recv, lastError: '',
-      role: resp.role || prev.role || '', name: resp.name || prev.name || '' });
+      role: newRole || resp.role || prev.role || '', name: resp.name || prev.name || '' });
     return { sent: sent, recv: recv, rejected: rejected, applied: recv + rejected };
   }
+
+  /* ---------- Действия администратора (лист _devices, _keys) ---------- */
+  async function adminRequest(action, params) {
+    const cfg = getConfig();
+    if (!cfg.url || !cfg.code) throw new Error('Синхронизация не настроена');
+    if (global.navigator && global.navigator.onLine === false) {
+      throw new Error('Нет подключения к интернету');
+    }
+    const payload = Object.assign({ v: 1, code: cfg.code, action: action }, params || {});
+    const resp = await requestJson(cfg.url, payload);
+    if (!resp || !resp.ok) throw serverError(resp);
+    return resp;
+  }
+
+  function usersList() { return adminRequest('users_list', {}); }
+  function userSetRole(deviceId, role) { return adminRequest('user_set_role', { deviceId: String(deviceId || ''), role: String(role || '') }); }
+  function userSetBlocked(deviceId, blocked) { return adminRequest('user_set_blocked', { deviceId: String(deviceId || ''), blocked: !!blocked }); }
 
   /* ---------- Запуск синхронизации ---------- */
   async function doSync() {
@@ -462,9 +562,11 @@
   }
 
   global.Sync = {
-    getConfig, setConfig, isConfigured,
-    getStatus, onStatus, onData,
+    getConfig, setConfig, clearConfig, isConfigured,
+    getStatus, onStatus, onData, onNotice,
     syncNow, start, pendingCount,
+    getDeviceId, clientInfo,
+    usersList, userSetRole, userSetBlocked,
     /* для тестов */
     _requestJson: requestJson
   };

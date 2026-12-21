@@ -388,8 +388,8 @@
       res = await W.Sync.syncNow();
       check('40. back to admin key', !!res && W.Sync.getStatus().role === 'admin' && W.Sync.getStatus().phase === 'ok');
 
-      /* ---------- Мастер цеха: статус видит, настроек нет ---------- */
-      localStorage.setItem('fj_role', 'operator');
+      /* ---------- Роль берётся из ключа: устройство с ключом мастера цеха ---------- */
+      W.Sync.setConfig(SYNC_URL, 'test-operator');
       W.__reloadMark = 1;
       W.location.reload();
       await sleep(300);
@@ -398,14 +398,19 @@
           && fr.contentDocument && fr.contentDocument.getElementById('journal-list');
       }, 15000, 'app reload operator');
       W = fr.contentWindow; D = fr.contentDocument;
-      await sleep(200);
+      W.confirm = function () { return true; };
+      await waitFor(function () { return W.Sync.getStatus().role === 'operator'; }, 8000, 'role from operator key');
+      await sleep(250);
       W.location.hash = '#/summary';
       await waitFor(function () { return D.getElementById('sync-card'); }, 5000, 'summary operator');
       await sleep(150);
-      check('41. operator: sync card without admin inputs',
+      check('41. operator key: sync card without admin inputs',
         !D.getElementById('sync-url') && !D.getElementById('btn-sync-save')
-        && !!D.getElementById('btn-sync-now') && D.getElementById('btn-sync-now').disabled === false);
+        && !!D.getElementById('btn-sync-now') && D.getElementById('btn-sync-now').disabled === false,
+        'role=' + W.Sync.getStatus().role);
       check('42. operator: header indicator visible', D.getElementById('sync-indicator').style.display !== 'none');
+      check('42b. operator: no «Люди» tab, role button not admin', D.getElementById('nav-users').style.display === 'none'
+        && !D.getElementById('role-toggle').classList.contains('role-admin'));
 
       /* ---------- Ручной ввод кода наклейки (сценарий iPhone, где нет BarcodeDetector) ---------- */
       W.location.hash = '#/cabinets';

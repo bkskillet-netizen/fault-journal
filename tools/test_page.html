@@ -118,6 +118,24 @@
       await sleep(250);
       var canvas = D.getElementById('qr-canvas');
       log('9. QR canvas: ' + canvas.width + 'x' + canvas.height + (canvas.width > 100 ? ' OK' : ' FAIL'));
+
+      // 9b. iPhone-ветка печати наклейки: картинка наклейки + «Поделиться»
+      var uaSet = false;
+      try {
+        Object.defineProperty(W.navigator, 'userAgent', { value: 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1', configurable: true });
+        uaSet = true;
+      } catch (e) { log('UA override err: ' + e.message); }
+      var shared = null;
+      try {
+        W.navigator.canShare = function (d) { return !!(d && d.files && d.files.length); };
+        W.navigator.share = function (d) { shared = d; return Promise.resolve(); };
+      } catch (e) { log('share stub err: ' + e.message); }
+      D.getElementById('qr-print').click();
+      await sleep(700);
+      var lblFile = shared && shared.files && shared.files[0];
+      log('9b. iPhone print shares label image: ' + (lblFile && lblFile.type === 'image/png' && lblFile.size > 2000 ? 'OK' : 'FAIL')
+        + ' (' + (lblFile ? lblFile.type + ' ' + lblFile.size + 'b' : 'no file') + ', ua=' + uaSet + ')');
+
       var hist = D.querySelectorAll('.record-card').length;
       log('10. cabinet history cards: ' + hist + (hist >= 1 ? ' OK' : ' FAIL'));
 

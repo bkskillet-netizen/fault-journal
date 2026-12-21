@@ -1,5 +1,5 @@
 /*!
- * qr.js — минимальный QR-кодер (байтовый режим, уровень коррекции M, версии 1–6).
+ * qr.js — минимальный QR-кодер (байтовый режим, уровень коррекции M, версии 1–13).
  * Без внешних зависимостей; ES3-совместим (работает и в старых движках).
  * API: FJQR.encode(text) -> { size, modules }, FJQR.toCanvas(canvas, text, opts)
  */
@@ -62,11 +62,24 @@
     3: [[1, 70, 44]],
     4: [[2, 50, 32]],
     5: [[2, 67, 43]],
-    6: [[4, 43, 27]]
+    6: [[4, 43, 27]],
+    7: [[4, 49, 31]],
+    8: [[2, 60, 38], [2, 61, 39]],
+    9: [[3, 58, 36], [2, 59, 37]],
+    10: [[4, 69, 43], [1, 70, 44]],
+    11: [[1, 80, 50], [4, 81, 51]],
+    12: [[6, 58, 36], [2, 59, 37]],
+    13: [[8, 59, 37], [1, 60, 38]]
   };
 
   /* Координаты центров выравнивающих узоров */
-  var ALIGN = { 1: [], 2: [6, 18], 3: [6, 22], 4: [6, 26], 5: [6, 30], 6: [6, 34] };
+  var ALIGN = {
+    1: [], 2: [6, 18], 3: [6, 22], 4: [6, 26], 5: [6, 30], 6: [6, 34],
+    7: [6, 22, 38], 8: [6, 24, 42], 9: [6, 26, 46], 10: [6, 28, 50],
+    11: [6, 30, 54], 12: [6, 32, 58], 13: [6, 34, 62]
+  };
+
+  var MAX_VERSION = 13;
 
   function utf8Bytes(str) {
     var out = [], i, c;
@@ -85,10 +98,15 @@
     return cap;
   }
 
+  /* Длина счётчика символов в байтовом режиме: 8 бит для v1–9, 16 бит для v10–26 */
+  function countBits(version) {
+    return version >= 10 ? 16 : 8;
+  }
+
   function pickVersion(len) {
     var v;
-    for (v = 1; v <= 6; v++) {
-      if (4 + 8 + len * 8 <= dataCapacity(v) * 8) return v;
+    for (v = 1; v <= MAX_VERSION; v++) {
+      if (4 + countBits(v) + len * 8 <= dataCapacity(v) * 8) return v;
     }
     return 0;
   }
@@ -105,7 +123,7 @@
     }
 
     pushBits(4, 4);            /* индикатор режима: байты */
-    pushBits(bytes.length, 8); /* длина в байтах (версии 1–9) */
+    pushBits(bytes.length, countBits(version)); /* длина в байтах */
     for (i = 0; i < bytes.length; i++) pushBits(bytes[i], 8);
 
     var totalBits = dataCap * 8;
@@ -161,6 +179,13 @@
       d ^= 0x537 << (bitLen(d) - bitLen(0x537));
     }
     return ((data << 10) | d) ^ 0x5412;
+  }
+
+  /* ---- Информация о версии (18 бит, BCH(18,6), для версий 7+) ---- */
+  function versionBits(version) {
+    var rem = version, i;
+    for (i = 0; i < 12; i++) rem = (rem << 1) ^ ((rem >>> 11) * 0x1f25);
+    return (version << 12) | rem;
   }
 
   /* ---- Функции маскирования ---- */
@@ -243,6 +268,16 @@
     }
     set(n - 8, 8, true); /* тёмный модуль */
 
+    /* информация о версии (v7+): 18 бит, без маски, два блока 6×3 */
+    if (version >= 7) {
+      var vbits = versionBits(version), vbit;
+      for (i = 0; i < 18; i++) {
+        vbit = ((vbits >> i) & 1) === 1;
+        set(n - 11 + (i % 3), Math.floor(i / 3), vbit);
+        set(Math.floor(i / 3), n - 11 + (i % 3), vbit);
+      }
+    }
+
     /* размещение данных «змейкой» */
     var totalBits = codewords.length * 8;
     var bitIdx = 0;
@@ -318,7 +353,7 @@
   function encode(text) {
     var bytes = utf8Bytes(String(text));
     var version = pickVersion(bytes.length);
-    if (!version) throw new Error('Слишком длинный текст для QR (максимум ~106 байт)');
+    if (!version) throw new Error('Слишком длинный текст для QR (максимум 331 байт)');
     var codewords = buildCodewords(bytes, version);
     var best = null, bestScore = Infinity, mask, mat, s;
     for (mask = 0; mask < 8; mask++) {

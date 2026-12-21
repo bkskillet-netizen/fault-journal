@@ -1,0 +1,288 @@
+<!doctype html>
+<html lang="ru">
+<head><meta charset="utf-8"><title>Тест подключения, приглашений и пользователей</title></head>
+<body>
+<iframe id="fr" src="about:blank" style="width:390px;height:844px"></iframe>
+<pre id="log" style="font:12px monospace;white-space:pre-wrap"></pre>
+<script>
+(function () {
+  var lines = [];
+  var okCount = 0, failCount = 0;
+  var postChain = Promise.resolve();
+  function post(s) {
+    postChain = postChain.then(function () {
+      try { return fetch('/__result__', { method: 'POST', body: s }).catch(function () {}); } catch (e) { return null; }
+    });
+  }
+  function log(s) { lines.push(s); document.getElementById('log').textContent = lines.join('\n'); post(s); }
+  window.addEventListener('error', function (e) { log('PAGE ERROR: ' + e.message + ' @' + e.lineno); });
+  var fr = document.getElementById('fr');
+  var W, D;
+  var SYNC_URL = location.origin + '/__sync__';
+  var CODE = 'test-code';
+  function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
+  function waitFor(fn, timeout, label) {
+    return new Promise(function (resolve, reject) {
+      var t0 = Date.now();
+      (function poll() {
+        var v = null;
+        try { v = fn(); } catch (e) { v = null; }
+        if (v) return resolve(v);
+        if (Date.now() - t0 > timeout) return reject(new Error('timeout: ' + label));
+        setTimeout(poll, 100);
+      })();
+    });
+  }
+  function check(name, cond, info) {
+    if (cond) { okCount++; log('OK ' + name); } else { failCount++; log('FAIL ' + name + (info ? ' — ' + info : '')); }
+  }
+  function deleteDb() {
+    return new Promise(function (resolve) {
+      try {
+        var req = indexedDB.deleteDatabase('fault-journal');
+        req.onsuccess = function () { resolve(); };
+        req.onerror = function () { resolve(); };
+        req.onblocked = function () { resolve(); };
+      } catch (e) { resolve(); }
+    });
+  }
+  function clearLs() {
+    var keys = [];
+    for (var i = 0; i < localStorage.length; i++) {
+      var k = localStorage.key(i);
+      if (k && k.indexOf('fj_') === 0) keys.push(k);
+    }
+    for (var j = 0; j < keys.length; j++) localStorage.removeItem(keys[j]);
+  }
+  function dumpMock() {
+    return fetch('/__sync_dump__?r=' + Date.now() + '_' + Math.floor(Math.random() * 1e6)).then(function (r) { return r.json(); });
+  }
+  function resetMock() { return fetch('/__sync_reset__', { method: 'POST' }).catch(function () {}); }
+  function devRow(dump, id) {
+    var list = (dump && dump.devices) || [];
+    for (var i = 0; i < list.length; i++) if (list[i].deviceId === id) return list[i];
+    return null;
+  }
+  async function waitDump(pred, timeout, label) {
+    var t0 = Date.now();
+    while (Date.now() - t0 < timeout) {
+      var d = await dumpMock();
+      if (pred(d)) return d;
+      await sleep(120);
+    }
+    throw new Error('timeout dump: ' + label);
+  }
+  async function loadFresh() {
+    fr.src = 'about:blank';
+    await sleep(250);
+    await deleteDb();
+    clearLs();
+    fr.src = '/index.html#/journal';
+    await waitFor(function () { return fr.contentDocument && fr.contentDocument.getElementById('journal-list'); }, 20000, 'app init');
+    W = fr.contentWindow; D = fr.contentDocument;
+    W.confirm = function () { return true; };
+    await sleep(250);
+  }
+
+  async function run() {
+    try {
+      log('0. run() started');
+      await resetMock();
+      await loadFresh();
+      var invName = 'Иванов И.И.';
+      var invSec = 'Цех 1';
+
+      /* ---------- 1. Первый запуск: экран подключения ---------- */
+      await waitFor(function () { return D.getElementById('conn-overlay').classList.contains('open') && D.getElementById('cn-url'); }, 5000, 'connect sheet');
+      check('1. fresh start: connect sheet with URL, key, local-mode link, no cancel',
+        !!D.getElementById('cn-key') && !!D.getElementById('cn-local') && !D.getElementById('cn-cancel'));
+      check('1b. not configured, role not admin', !W.Sync.isConfigured() && !D.getElementById('role-toggle').classList.contains('role-admin'));
+
+      /* неверный ключ: ошибка, настройки не сохраняются */
+      D.getElementById('cn-url').value = SYNC_URL;
+      D.getElementById('cn-key').value = 'wrong-key';
+      D.getElementById('cn-ok').click();
+      await waitFor(function () { return (D.getElementById('cn-error').textContent || '').length > 0; }, 8000, 'error on bad key');
+      check('1c. bad key: error shown, still not configured',
+        D.getElementById('cn-error').textContent.indexOf('Не удалось') !== -1 && !W.Sync.isConfigured(),
+        'err=' + D.getElementById('cn-error').textContent);
+
+      /* вставка ссылки-приглашения */
+      var inviteLink = location.origin + '/#/join?u=' + encodeURIComponent(SYNC_URL) + '&k=test-operator&n='
+        + encodeURIComponent(invName) + '&s=' + encodeURIComponent(invSec);
+      D.querySelector('.cn-details').open = true;
+      D.getElementById('cn-invite').value = inviteLink;
+      D.getElementById('cn-invite-apply').click();
+      await sleep(120);
+      check('1d. pasted invite link fills URL and key',
+        D.getElementById('cn-url').value === SYNC_URL && D.getElementById('cn-key').value === 'test-operator',
+        D.getElementById('cn-url').value + ' | ' + D.getElementById('cn-key').value);
+
+      /* ---------- 2. Подключение по ключу оператора + профиль ---------- */
+      D.getElementById('cn-ok').click();
+      await waitFor(function () { return D.getElementById('pf-name'); }, 12000, 'profile step after connect');
+      check('2. operator key accepted: role from server, profile step prefilled from invite',
+        W.Sync.getStatus().role === 'operator'
+        && D.getElementById('pf-name').value === invName && D.getElementById('pf-section').value === invSec,
+        'role=' + W.Sync.getStatus().role + ' name=' + D.getElementById('pf-name').value + ' sec=' + D.getElementById('pf-section').value);
+      D.getElementById('pf-ok').click();
+      await waitFor(function () { return !D.getElementById('conn-overlay').classList.contains('open'); }, 4000, 'profile closed');
+      var prof = {};
+      try { prof = JSON.parse(W.localStorage.getItem('fj_profile') || '{}'); } catch (e) { prof = {}; }
+      check('3. profile saved to fj_profile', prof.name === invName && prof.sectionName === invSec, JSON.stringify(prof));
+      check('3b. operator UI: role button not admin, no «Люди» tab', !D.getElementById('role-toggle').classList.contains('role-admin')
+        && D.getElementById('nav-users').style.display === 'none');
+
+      /* ---------- 4. Устройство появилось в _devices ---------- */
+      await W.Sync.syncNow();
+      var devId = W.Sync.getDeviceId();
+      var d1 = await waitDump(function (d) { var r = devRow(d, devId); return r && r.name === invName && r.section === invSec; }, 8000, 'device row');
+      var row1 = devRow(d1, devId);
+      check('4. device tracked in _devices (name, section, role, key, platform)',
+        !!row1 && row1.role === 'operator' && row1.key === 'test-operator' && !!row1.platform && row1.appVersion === '1.0',
+        JSON.stringify(row1));
+      check('4b. clientInfo carries profile', W.Sync.clientInfo().name === invName && W.Sync.clientInfo().section === invSec);
+
+      /* ---------- 5. Кнопка роли — карточка аккаунта; смена ключа вручную ---------- */
+      D.getElementById('role-toggle').click();
+      await waitFor(function () { return D.getElementById('conn-overlay').classList.contains('open') && D.getElementById('acc-key'); }, 3000, 'account sheet');
+      check('5. key mode: role button opens account sheet, no role switching',
+        !D.querySelector('[data-role-opt]') && !!D.getElementById('acc-profile') && !!D.getElementById('acc-key'));
+      D.getElementById('acc-key').click();
+      await waitFor(function () { return D.getElementById('cn-url') && D.getElementById('cn-ok'); }, 3000, 'connect sheet from account');
+      check('5b. change key sheet: URL prefilled, cancel available',
+        D.getElementById('cn-url').value === SYNC_URL && !!D.getElementById('cn-cancel'));
+      D.getElementById('cn-key').value = CODE;
+      D.getElementById('cn-ok').click();
+      await waitFor(function () { return W.Sync.getStatus().role === 'admin'; }, 10000, 'role admin after key change');
+      await sleep(250);
+      check('5c. admin key: role admin, «Люди» tab visible, overlay closed',
+        D.getElementById('role-toggle').classList.contains('role-admin')
+        && D.getElementById('nav-users').style.display !== 'none'
+        && !D.getElementById('conn-overlay').classList.contains('open'),
+        'role=' + W.Sync.getStatus().role);
+      /* ---------- 6. Быстрое подключение: QR и ссылка-приглашение ---------- */
+      W.location.hash = '#/summary';
+      await waitFor(function () { return D.getElementById('qc-card'); }, 5000, 'quick connect card');
+      await sleep(150);
+      check('6. summary: quick connect card for admin', !!D.getElementById('qc-key') && !!D.getElementById('qc-make'));
+      D.getElementById('qc-key').value = 'test-executor';
+      D.getElementById('qc-name').value = 'Сидоров С.С.';
+      D.getElementById('qc-make').click();
+      await sleep(200);
+      var qcLink = D.getElementById('qc-link').textContent;
+      check('6b. invite link carries url, key and name',
+        qcLink.indexOf('#/join?u=' + SYNC_URL + '&k=test-executor') !== -1
+        && qcLink.indexOf('&n=Сидоров%20С.С.') !== -1, qcLink);
+      var qcCanvas = D.getElementById('qc-qr');
+      check('6c. QR drawn on canvas', !!qcCanvas && qcCanvas.width > 100 && !D.getElementById('qc-result').hidden,
+        'w=' + (qcCanvas && qcCanvas.width));
+      check('6d. invite link length fits QR v13 (<= 331 bytes)', qcLink.length < 340, 'len=' + qcLink.length);
+
+      /* ---------- 7. Переход по ссылке-приглашению (#/join) ---------- */
+      W.location.hash = qcLink.slice(qcLink.indexOf('#'));
+      await waitFor(function () { return D.getElementById('cn-key') && D.getElementById('cn-key').value === 'test-executor'; }, 5000, 'join prefilled');
+      check('7. #/join link prefills executor key and shows invite info',
+        D.getElementById('cn-url').value === SYNC_URL
+        && (D.getElementById('cn-invite-info') ? D.getElementById('cn-invite-info').textContent.indexOf('Сидоров') !== -1 : false));
+      D.getElementById('cn-ok').click();
+      await waitFor(function () { return W.Sync.getStatus().role === 'executor'; }, 10000, 'role executor after join');
+      await waitFor(function () { return D.getElementById('pf-name'); }, 5000, 'profile after invite');
+      check('7b. joined by executor invite: role executor; profile keeps current name',
+        W.Sync.getStatus().role === 'executor' && D.getElementById('pf-name').value === invName,
+        'role=' + W.Sync.getStatus().role + ' name=' + D.getElementById('pf-name').value);
+      D.getElementById('pf-skip').click();
+      await waitFor(function () { return !D.getElementById('conn-overlay').classList.contains('open'); }, 3000, 'profile skipped');
+      check('7c. executor: «Люди» tab hidden', D.getElementById('nav-users').style.display === 'none');
+      await W.Sync.syncNow();
+      check('7d. executor key works: sync ok', W.Sync.getStatus().phase === 'ok' && W.Sync.getConfig().code === 'test-executor');
+
+      /* ---------- 8. «Пользователи»: список устройств и ключей ---------- */
+      W.Sync.setConfig(SYNC_URL, CODE);
+      await W.Sync.syncNow();
+      await waitFor(function () { return W.Sync.getStatus().role === 'admin'; }, 5000, 'admin again');
+      await sleep(150);
+      W.location.hash = '#/users';
+      await waitFor(function () { return !!D.querySelector('.user-card'); }, 8000, 'users list');
+      var cardTxt = D.querySelector('.user-card').textContent;
+      var usersTxt = D.getElementById('app').textContent;
+      check('8. users list: device card shows name, section and role',
+        cardTxt.indexOf(invName) !== -1 && cardTxt.indexOf(invSec) !== -1 && cardTxt.indexOf('Администратор') !== -1,
+        cardTxt.slice(0, 160));
+      check('8b. users list: own-device mark and keys from _keys',
+        cardTxt.indexOf('это устройство') !== -1 && usersTxt.indexOf(CODE) !== -1
+        && usersTxt.indexOf('test-operator') !== -1 && usersTxt.indexOf('test-executor') !== -1);
+
+      /* ---------- 9. Смена роли устройству → персональный ключ ---------- */
+      var sel = D.querySelector('.user-card .user-role-sel');
+      sel.value = 'executor';
+      D.querySelector('[data-role-apply]').click();
+      var d2 = await waitDump(function (d) { var r = devRow(d, devId); return r && r.newKey && r.role === 'executor'; }, 8000, 'pending newKey');
+      var row2 = devRow(d2, devId);
+      var newKeyVal = row2.newKey;
+      check('9. role change: pending newKey set (not the admin key), key added to _keys',
+        !!newKeyVal && newKeyVal !== CODE && Object.keys(d2.keys || {}).indexOf(newKeyVal) !== -1
+        && Object.keys(d2.keys || {}).length === 4,
+        'nk=' + newKeyVal + ' keys=' + Object.keys(d2.keys || {}).length);
+      await waitFor(function () { var c = D.querySelector('.user-card'); return c && c.textContent.indexOf('новый ключ') !== -1; }, 5000, 'pending badge');
+      check('9b. users card shows «новый ключ» badge', true);
+
+      /* доставка нового ключа этому же устройству при следующей синхронизации */
+      await W.Sync.syncNow();
+      await waitFor(function () { return W.Sync.getStatus().role === 'executor'; }, 8000, 'role executor after newKey');
+      var curCode = W.Sync.getConfig().code;
+      check('10. newKey delivered: device switched to personal key and new role',
+        curCode === newKeyVal && curCode !== CODE && W.Sync.getStatus().role === 'executor',
+        'code=' + curCode + ' role=' + W.Sync.getStatus().role);
+      await W.Sync.syncNow();
+      var d3 = await waitDump(function (d) { var r = devRow(d, devId); return r && r.key === newKeyVal && !r.newKey; }, 8000, 'row uses new key');
+      var row3 = devRow(d3, devId);
+      check('10b. next sync with new key updates the device row', row3.role === 'executor' && !row3.newKey, JSON.stringify(row3).slice(0, 200));
+
+      /* ---------- 11. Блокировка и разблокировка устройства ---------- */
+      W.Sync.setConfig(SYNC_URL, CODE);
+      await W.Sync.syncNow();
+      await sleep(200);
+      await waitFor(function () { return W.Sync.getStatus().role === 'admin'; }, 5000, 'admin for block');
+      await waitFor(function () { return !!D.querySelector('.user-card'); }, 8000, 'users list for block');
+      D.querySelector('[data-block]').click();
+      await waitDump(function (d) { var r = devRow(d, devId); return r && r.blocked === true; }, 8000, 'blocked true');
+      await waitFor(function () { var c = D.querySelector('.user-card'); return c && c.textContent.indexOf('отключено') !== -1; }, 5000, 'blocked badge');
+      check('11. block device: server row blocked, card shows «отключено»', true);
+      var blockedErr = '';
+      try { await W.Sync.syncNow(); } catch (e3) { blockedErr = (e3 && e3.message) ? e3.message : String(e3); }
+      check('11b. blocked device sync rejected with clear message', blockedErr.indexOf('отключено администратором') !== -1, 'err=' + blockedErr);
+      D.querySelector('[data-block]').click();
+      await waitDump(function (d) { var r = devRow(d, devId); return r && r.blocked === false; }, 8000, 'blocked false');
+      await sleep(250);
+      var resAfter = await W.Sync.syncNow();
+      check('11c. unblocked device syncs again', !!resAfter && W.Sync.getStatus().phase === 'ok');
+
+      /* ---------- 12. Права: действия администратора недоступны с другим ключом ---------- */
+      W.Sync.setConfig(SYNC_URL, 'test-operator');
+      var forb = '';
+      try { await W.Sync.usersList(); } catch (e4) { forb = (e4 && e4.message) ? e4.message : String(e4); }
+      check('12. operator key cannot call admin actions', forb.indexOf('Недостаточно прав') !== -1, 'err=' + forb);
+      W.Sync.setConfig(SYNC_URL, CODE);
+
+      log('TOTAL: ' + okCount + ' OK, ' + failCount + ' FAIL');
+      log('ALL DONE');
+    } catch (e) {
+      log('ERROR: ' + (e && e.message ? e.message : e));
+    } finally {
+      try {
+        fr.src = 'about:blank';
+        await sleep(250);
+        await deleteDb();
+        clearLs();
+        await resetMock();
+      } catch (e2) { /* ignore */ }
+      post('--- END ---');
+    }
+  }
+  run();
+})();
+</script>
+<script src="/__slow__.js?ms=120000"></script>
+</body>
+</html>

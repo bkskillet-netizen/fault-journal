@@ -1,8 +1,10 @@
-"""qr_verify.py — независимый декодер матриц QR (байтовый режим, уровень M, версии 1-6).
+"""qr_verify.py — независимый декодер матриц QR (байтовый режим, уровень M, версии 1-13).
 
 Проверяет js/qr.js: читает выгрузку qr_dump.js и восстанавливает текст,
-контролируя формат, маску, зигзаг, де-интерливинг и синдромы Рида-Соломона.
+контролируя формат, маску, информацию о версии (v7+), зигзаг, де-интерливинг
+и синдромы Рида-Соломона.
 """
+import re
 import sys
 
 RS_M = {
@@ -12,8 +14,19 @@ RS_M = {
     4: [(2, 50, 32)],
     5: [(2, 67, 43)],
     6: [(4, 43, 27)],
+    7: [(4, 49, 31)],
+    8: [(2, 60, 38), (2, 61, 39)],
+    9: [(3, 58, 36), (2, 59, 37)],
+    10: [(4, 69, 43), (1, 70, 44)],
+    11: [(1, 80, 50), (4, 81, 51)],
+    12: [(6, 58, 36), (2, 59, 37)],
+    13: [(8, 59, 37), (1, 60, 38)],
 }
-ALIGN = {1: [], 2: [6, 18], 3: [6, 22], 4: [6, 26], 5: [6, 30], 6: [6, 34]}
+ALIGN = {
+    1: [], 2: [6, 18], 3: [6, 22], 4: [6, 26], 5: [6, 30], 6: [6, 34],
+    7: [6, 22, 38], 8: [6, 24, 42], 9: [6, 26, 46], 10: [6, 28, 50],
+    11: [6, 30, 54], 12: [6, 32, 58], 13: [6, 34, 62],
+}
 
 # GF(256), полином 0x11D
 EXP = [0] * 512
@@ -72,6 +85,14 @@ def format_bits(mask):
     return ((data << 10) | d) ^ 0x5412
 
 
+def version_bits(version):
+    """18-битная информация о версии (BCH(18,6)), версии 7+"""
+    rem = version
+    for _ in range(12):
+        rem = (rem << 1) ^ ((rem >> 11) * 0x1F25)
+    return (version << 12) | rem
+
+
 def decode(rows):
     n = len(rows)
     m = [[ch == '1' for ch in row] for row in rows]
@@ -107,6 +128,20 @@ def decode(rows):
     assert level == 0, f"ECC level bits {level:02b} != 00 (M)"
     assert fb == format_bits(mask), f"format BCH mismatch: {fb:015b}"
     assert m[n - 8][8] is True, "dark module missing"
+
+    # информация о версии (v7+): 18 бит, два блока 6×3
+    if version >= 7:
+        vb1 = 0
+        vb2 = 0
+        for i in range(18):
+            r1, c1 = n - 11 + (i % 3), i // 3
+            r2, c2 = i // 3, n - 11 + (i % 3)
+            assert m[r1][c1] == m[r2][c2], f"version info copies differ at bit {i}"
+            if m[r1][c1]:
+                vb1 |= 1 << i
+            if m[r2][c2]:
+                vb2 |= 1 << i
+        assert vb1 == version_bits(version), f"version info mismatch: {vb1:018b} vs {version_bits(version):018b}"
 
     # карта служебных модулей
     res = [[False] * n for _ in range(n)]
@@ -144,6 +179,10 @@ def decode(rows):
         else:
             mark(8, 15 - i - 1)
     mark(n - 8, 8)
+    if version >= 7:
+        for i in range(18):
+            mark(n - 11 + (i % 3), i // 3)
+            mark(i // 3, n - 11 + (i % 3))
 
     # чтение битов данных «змейкой»
     bits = []
@@ -215,7 +254,7 @@ def decode(rows):
 
     mode = take(4)
     assert mode == 4, f"mode {mode} != byte(4)"
-    length = take(8)
+    length = take(16 if version >= 10 else 8)
     out = bytearray()
     for _ in range(length):
         out.append(take(8))
@@ -229,18 +268,25 @@ def main():
     ok_all = True
     checked = 0
     while i < len(lines):
-        if lines[i].startswith('TEXT '):
-            parts = lines[i].split()
-            text = parts[1]
-            size = int(parts[3])
+        m = re.match(r'^TEXT_HEX ([0-9a-f]*) SIZE (\d+)$', lines[i])
+        if m:
+            text = bytes.fromhex(m.group(1)).decode('utf-8')
+            size = int(m.group(2))
             rows = lines[i + 1:i + 1 + size]
             assert len(rows) == size
             got, version, mask = decode(rows)
             ok = got == text
             ok_all = ok_all and ok
             checked += 1
-            print(f"{'OK' if ok else 'MISMATCH'}: '{text}' -> '{got}' (v{version}, mask {mask})")
+            label = text if len(text) <= 48 else text[:45] + '...'
+            print(f"{'OK' if ok else 'MISMATCH'}: '{label}' len={len(text.encode('utf-8'))} (v{version}, mask {mask})")
             i += 1 + size
+        elif lines[i].startswith('ERROR_EXPECTED'):
+            raised = lines[i].endswith('RAISED') and 'NOT_RAISED' not in lines[i]
+            ok_all = ok_all and raised
+            checked += 1
+            print(('OK' if raised else 'FAIL') + ': ' + lines[i])
+            i += 1
         else:
             i += 1
     print(f"checked: {checked}")

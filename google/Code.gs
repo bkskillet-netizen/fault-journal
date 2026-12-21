@@ -51,6 +51,16 @@ var KEY_HEADER = ['key', 'role', 'name', 'active'];
 var RECORD_FROZEN_FIELDS = ['id', 'createdAt', 'sectionId', 'sectionName', 'cabinetId', 'cabinetCode',
                             'location', 'type', 'severity', 'description', 'author', 'photos'];
 
+/* ---------- Устройства (лист _devices): кто подключён и с какой ролью ----------
+   Заполняется при каждой синхронизации по блоку client в запросе.
+   Колонки: deviceId, name, section, key, role, keyName, platform, appVersion,
+            firstSeen, lastSeen, blocked, newKey
+   newKey — отложенный новый ключ (выдаётся администратором при смене роли):
+   сервер отдаёт его устройству в ответе на следующую синхронизацию и очищает. */
+var DEVICES_SHEET = '_devices';
+var DEVICE_HEADER = ['deviceId', 'name', 'section', 'key', 'role', 'keyName', 'platform', 'appVersion',
+                     'firstSeen', 'lastSeen', 'blocked', 'newKey'];
+
 /* ================= HTTP ================= */
 
 function doPost(e) {
@@ -107,6 +117,7 @@ function setup() {
     code = String(code);
   }
   setupKeys(ss, code);
+  ensureDevices(ss);
   SpreadsheetApp.flush();
   var text = keysText(ss);
   Logger.log('Готово. Ключи синхронизации (лист _keys):\n' + text);
@@ -310,6 +321,159 @@ function canApply(role, store, existing, item) {
   return false;
 }
 
+/* ================= Устройства: учёт при синхронизации ================= */
+
+function isTrueCell(v) {
+  if (v === true || v === 1) return true;
+  if (v === false || v === 0) return false;
+  var s = String(v == null ? '' : v).toLowerCase();
+  return s === 'true' || s === '1' || s === 'да' || s === 'yes';
+}
+
+function ensureDevices(ss) {
+  var sh = ss.getSheetByName(DEVICES_SHEET);
+  if (!sh) {
+    sh = ss.insertSheet(DEVICES_SHEET);
+    sh.getRange(1, 1, 1, DEVICE_HEADER.length).setValues([DEVICE_HEADER]);
+    return sh;
+  }
+  var first = sh.getRange(1, 1, 1, DEVICE_HEADER.length).getValues()[0];
+  var same = true;
+  for (var i = 0; i < DEVICE_HEADER.length; i++) {
+    if (String(first[i]) !== DEVICE_HEADER[i]) { same = false; break; }
+  }
+  if (!same) sh.getRange(1, 1, 1, DEVICE_HEADER.length).setValues([DEVICE_HEADER]);
+  return sh;
+}
+
+/* Обновляет строку устройства по данным синхронизации; возвращает {index, row} */
+function trackDevice(ss, code, info, client) {
+  if (!client || !client.id) return null;
+  var sh = ensureDevices(ss);
+  var values = sh.getDataRange().getValues();
+  var id = String(client.id);
+  var now = Date.now();
+  var name = String(client.name || '').trim();
+  var section = String(client.section || '').trim();
+  var platform = String(client.platform || '').trim();
+  var ver = String(client.appVersion || '').trim();
+  var i;
+  for (i = 1; i < values.length; i++) {
+    if (String(values[i][0]) === id) break;
+  }
+  if (i < values.length) {
+    var row = values[i].slice(0);
+    while (row.length < DEVICE_HEADER.length) row.push('');
+    if (name) row[1] = name;
+    if (section) row[2] = section;
+    row[3] = code;
+    if (!row[11]) row[4] = info.role; /* пока не назначен новый ключ — роль по текущему */
+    row[5] = info.name;
+    if (platform) row[6] = platform;
+    if (ver) row[7] = ver;
+    row[9] = now;
+    sh.getRange(i + 1, 1, 1, DEVICE_HEADER.length).setValues([row]);
+    return { index: i, row: row };
+  }
+  var created = [id, name, section, code, info.role, info.name, platform, ver, now, now, false, ''];
+  sh.getRange(values.length + 1, 1, 1, DEVICE_HEADER.length).setValues([created]);
+  return { index: values.length, row: created };
+}
+
+/* ================= Действия администратора (payload.action) ================= */
+
+function handleAction(ss, info, role, payload) {
+  var action = String(payload.action || '');
+  if (role !== 'admin') return { ok: false, error: 'forbidden' };
+  var lock = LockService.getScriptLock();
+  if (!lock.tryLock(20000)) return { ok: false, error: 'busy' };
+  try {
+    if (action === 'users_list') return actionUsersList(ss);
+    if (action === 'user_set_role') return actionUserSetRole(ss, payload);
+    if (action === 'user_set_blocked') return actionUserSetBlocked(ss, payload);
+    return { ok: false, error: 'bad_request' };
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function actionUsersList(ss) {
+  var users = [];
+  var dsh = ss.getSheetByName(DEVICES_SHEET);
+  if (dsh) {
+    var dv = dsh.getDataRange().getValues();
+    for (var i = 1; i < dv.length; i++) {
+      if (!dv[i][0]) continue;
+      users.push({
+        deviceId: String(dv[i][0]),
+        name: String(dv[i][1] || ''),
+        section: String(dv[i][2] || ''),
+        role: String(dv[i][4] || ''),
+        keyName: String(dv[i][5] || ''),
+        platform: String(dv[i][6] || ''),
+        appVersion: String(dv[i][7] || ''),
+        firstSeen: Number(dv[i][8]) || 0,
+        lastSeen: Number(dv[i][9]) || 0,
+        blocked: isTrueCell(dv[i][10]),
+        pendingRole: !!dv[i][11]
+      });
+    }
+  }
+  var keys = [];
+  var ksh = ss.getSheetByName(KEYS_SHEET);
+  if (ksh) {
+    var kv = ksh.getDataRange().getValues();
+    for (var r = 1; r < kv.length; r++) {
+      if (!kv[r][0]) continue;
+      keys.push({
+        key: String(kv[r][0]),
+        role: normRole(kv[r][1]) || String(kv[r][1] || ''),
+        name: String(kv[r][2] || ''),
+        active: isActiveCell(kv[r][3])
+      });
+    }
+  }
+  return { ok: true, users: users, keys: keys, serverTime: Date.now() };
+}
+
+/* Смена роли устройства: создаём персональный ключ с нужной ролью и отдаём его устройству */
+function actionUserSetRole(ss, payload) {
+  var deviceId = String(payload.deviceId || '');
+  var target = normRole(payload.role);
+  if (!deviceId || !target) return { ok: false, error: 'bad_request' };
+  var dsh = ensureDevices(ss);
+  var dv = dsh.getDataRange().getValues();
+  var idx = -1;
+  for (var i = 1; i < dv.length; i++) {
+    if (String(dv[i][0]) === deviceId) { idx = i; break; }
+  }
+  if (idx === -1) return { ok: false, error: 'device_not_found' };
+  var row = dv[idx].slice(0);
+  while (row.length < DEVICE_HEADER.length) row.push('');
+  var ksh = ensureKeys(ss);
+  var k = newKey();
+  var who = String(row[1] || '').trim() || 'Пользователь';
+  ksh.appendRow([k, target, who, true]);
+  row[4] = target;
+  row[11] = k;
+  dsh.getRange(idx + 1, 1, 1, DEVICE_HEADER.length).setValues([row]);
+  return { ok: true, role: target };
+}
+
+function actionUserSetBlocked(ss, payload) {
+  var deviceId = String(payload.deviceId || '');
+  if (!deviceId) return { ok: false, error: 'bad_request' };
+  var dsh = ensureDevices(ss);
+  var dv = dsh.getDataRange().getValues();
+  var idx = -1;
+  for (var i = 1; i < dv.length; i++) {
+    if (String(dv[i][0]) === deviceId) { idx = i; break; }
+  }
+  if (idx === -1) return { ok: false, error: 'device_not_found' };
+  dsh.getRange(idx + 1, 11).setValue(!!payload.blocked);
+  return { ok: true, blocked: !!payload.blocked };
+}
+
 /* ================= Обработка запроса синхронизации ================= */
 
 function handle(payload) {
@@ -323,9 +487,18 @@ function handle(payload) {
   var role = info.role;
   var rejected = [];
 
+  var action = payload.action ? String(payload.action) : '';
+  if (action) return handleAction(ss, info, role, payload);
+
   var lock = LockService.getScriptLock();
   if (!lock.tryLock(20000)) return { ok: false, error: 'busy' };
   try {
+    var codeStr = String(payload.code || '');
+    var dev = null;
+    if (payload.client && payload.client.id) {
+      dev = trackDevice(ss, codeStr, info, payload.client);
+      if (dev && isTrueCell(dev.row[10])) return { ok: false, error: 'device_blocked' };
+    }
     var since = (payload.since === null || payload.since === undefined)
       ? null : (Number(payload.since) || 0);
     var changesIn = payload.changes || {};
@@ -383,7 +556,20 @@ function handle(payload) {
 
     var serverTime = Date.now();
     if (serverTime < nowMs) serverTime = nowMs;
-    return { ok: true, serverTime: serverTime, changes: out, rejected: rejected, role: role, name: info.name };
+    var resp = { ok: true, serverTime: serverTime, changes: out, rejected: rejected, role: role, name: info.name };
+    /* отложенный ключ (смена роли администратором) — отдаём устройству и очищаем */
+    if (dev) {
+      var nk = String(dev.row[11] || '');
+      if (nk && nk !== codeStr) {
+        var nInfo = getKeyInfo(ss, nk);
+        if (nInfo) {
+          resp.newKey = nk;
+          resp.newRole = nInfo.role;
+          ensureDevices(ss).getRange(dev.index + 1, 12).setValue('');
+        }
+      }
+    }
+    return resp;
   } finally {
     lock.releaseLock();
   }

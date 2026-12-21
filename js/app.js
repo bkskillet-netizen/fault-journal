@@ -11,6 +11,7 @@
   const LS_THEME = 'fj_theme';
   const LS_ROLE = 'fj_role';
   const LS_PIN = 'fj_pin_hash';
+  const LS_PROFILE = 'fj_profile';
 
   /* ---------- Роли ---------- */
   const ROLE_LABEL = { operator: 'Мастер цеха', executor: 'Исполнитель', admin: 'Администратор' };
@@ -29,7 +30,10 @@
     cabinets: { q: '', showAdd: false },
     cabinetEdit: {},
     sections: { addOpen: false, editId: null },
-    role: null
+    role: null,
+    pendingInvite: null,
+    qc: null,
+    users: { loading: false, error: '', users: null, keys: null }
   };
 
   let timerId = null;
@@ -80,6 +84,8 @@
     else if (page === 'sections') renderSections();
     else if (page === 'summary') renderSummary();
     else if (page === 'record') renderRecord(r.parts[1]);
+    else if (page === 'join') renderJoin(r.query);
+    else if (page === 'users') { ui.users = { loading: false, error: '', users: null, keys: null }; renderUsers(); }
     else renderJournal();
     window.scrollTo(0, 0);
   }
@@ -118,17 +124,43 @@
     }
   }
 
+  /* Профиль сотрудника: имя и участок (хранится в fj_profile, уходит на сервер в client) */
+  function getProfile() {
+    try {
+      const p = JSON.parse(localStorage.getItem(LS_PROFILE) || '{}');
+      return p && typeof p === 'object' ? p : {};
+    } catch (e) {
+      return {};
+    }
+  }
+  function saveProfile(p) {
+    try { localStorage.setItem(LS_PROFILE, JSON.stringify(p || {})); } catch (e) { /* ignore */ }
+  }
+  function profileName() { return String(getProfile().name || '').trim(); }
+  function storedAuthor() {
+    try { return localStorage.getItem(LS_AUTHOR) || ''; } catch (e) { return ''; }
+  }
+
+  /* Режим ключа: синхронизация настроена — роль определяется ключом доступа,
+     ручной выбор роли и PIN не используются. Без синхронизации — прежний режим. */
+  function keyMode() { return !!(window.Sync && Sync.isConfigured()); }
+
   function isAdmin() { return ui.role === 'admin'; }
   function canResolve() { return ui.role === 'executor' || ui.role === 'admin'; }
 
   function updateRoleButton() {
-    const btn = document.getElementById('role-toggle');
-    if (!btn) return;
     const r = ui.role || 'operator';
-    btn.innerHTML = ic(ROLE_ICON[r] || 'user');
-    btn.title = 'Роль: ' + (ROLE_LABEL[r] || '—');
-    btn.setAttribute('aria-label', btn.title);
-    btn.classList.toggle('role-admin', r === 'admin');
+    const btn = document.getElementById('role-toggle');
+    if (btn) {
+      btn.innerHTML = ic(ROLE_ICON[r] || 'user');
+      btn.title = 'Роль: ' + (ROLE_LABEL[r] || '—');
+      btn.setAttribute('aria-label', btn.title);
+      btn.classList.toggle('role-admin', r === 'admin');
+    }
+    const navUsers = document.getElementById('nav-users');
+    if (navUsers) navUsers.style.display = isAdmin() ? '' : 'none';
+    const inner = document.querySelector('.bottom-nav-inner');
+    if (inner) inner.classList.toggle('nav-5', isAdmin());
   }
 
   function roleOptHtml(value, cur) {
@@ -148,15 +180,21 @@
       <div class="sheet-title">${required ? 'Кто вы на этом устройстве?' : 'Роль на этом устройстве'}</div>
       <div class="sheet-sub">${required
         ? 'Роль определяет доступные действия. Сменить её можно в шапке; вход в «Администратор» — по PIN.'
-        : 'Роль определяет, что доступно на этом телефоне.'}</div>
+        : 'Роль определяет, что доступно на этом телефоне. Режим без синхронизации: данные хранятся только здесь.'}</div>
       ${roleOptHtml('operator', ui.role)}
       ${roleOptHtml('executor', ui.role)}
       ${roleOptHtml('admin', ui.role)}
+      <button type="button" class="btn btn-block" id="role-profile">${ic('user')}Имя и участок</button>
+      <button type="button" class="btn btn-block" id="role-connect">${ic('cloud')}Подключиться к журналу</button>
       ${required ? '' : '<button type="button" class="btn btn-block" id="role-cancel">Отмена</button>'}`;
     overlay.classList.add('open');
     sheet.querySelectorAll('[data-role-opt]').forEach((b) => b.addEventListener('click', () => {
       requestRoleChange(b.getAttribute('data-role-opt'));
     }));
+    const pfBtn = sheet.querySelector('#role-profile');
+    if (pfBtn) pfBtn.addEventListener('click', () => { closeRoleSheet(); openProfileSheet(); });
+    const cnBtn = sheet.querySelector('#role-connect');
+    if (cnBtn) cnBtn.addEventListener('click', () => { closeRoleSheet(); openConnectSheet(false); });
     const cancel = sheet.querySelector('#role-cancel');
     if (cancel) cancel.addEventListener('click', closeRoleSheet);
   }
@@ -252,6 +290,252 @@
   }
 
 
+
+  /* ---------- Подключение, профиль, аккаунт (оверлей conn-overlay) ---------- */
+  function openConnOverlay(html) {
+    const ov = document.getElementById('conn-overlay');
+    const sheet = document.getElementById('conn-sheet');
+    sheet.innerHTML = html;
+    ov.classList.add('open');
+    return sheet;
+  }
+
+  function closeConnOverlay() {
+    const ov = document.getElementById('conn-overlay');
+    if (ov) ov.classList.remove('open');
+  }
+
+  /* Минимальное кодирование параметров ссылки-приглашения: экранируем только то,
+     что ломает разбор (#, &, =, +, %, пробел); сам URL при этом остаётся читаемым */
+  function encParam(v) {
+    return String(v == null ? '' : v)
+      .replace(/%/g, '%25')
+      .replace(/&/g, '%26')
+      .replace(/=/g, '%3D')
+      .replace(/#/g, '%23')
+      .replace(/\+/g, '%2B')
+      .replace(/\s/g, '%20');
+  }
+
+  /* Ссылка-приглашение: адрес приложения + параметры подключения в hash */
+  function buildInviteLink(p) {
+    let base = '';
+    try {
+      base = location.origin + location.pathname.replace(/index\.html$/i, '');
+    } catch (e) { base = ''; }
+    let link = base + '#/join?u=' + encParam(p.url) + '&k=' + encParam(p.key);
+    if (p.name) link += '&n=' + encParam(p.name);
+    if (p.section) link += '&s=' + encParam(p.section);
+    return link;
+  }
+
+  /* Разбор ссылки-приглашения (полной или из QR): { url, key, name, section } или null */
+  function parseInviteLink(text) {
+    const s = String(text || '').trim();
+    if (!s) return null;
+    const hi = s.indexOf('#');
+    if (hi === -1) return null;
+    const hash = s.slice(hi + 1);
+    const qi = hash.indexOf('?');
+    if (qi === -1) return null;
+    const path = hash.slice(0, qi).replace(/^\/+/, '');
+    if (path !== 'join') return null;
+    let q;
+    try { q = new URLSearchParams(hash.slice(qi + 1)); } catch (e) { return null; }
+    const url = String(q.get('u') || '').trim();
+    const key = String(q.get('k') || '').trim();
+    if (!url || !key) return null;
+    return {
+      url: url, key: key,
+      name: String(q.get('n') || '').trim(),
+      section: String(q.get('s') || '').trim()
+    };
+  }
+
+  /* Экран «Подключение к журналу»: URL + ключ доступа → пробная синхронизация →
+     роль определяется ключом. required=true — первый запуск (без отмены). */
+  function openConnectSheet(required, invite) {
+    const inv = invite || {};
+    const cfg = (window.Sync && Sync.getConfig) ? Sync.getConfig() : { url: '', code: '' };
+    ui.pendingInvite = { name: inv.name || '', section: inv.section || '' };
+    const sheet = openConnOverlay(`
+      <div class="sheet-title">${ic('cloud', 'ic-sm')}Подключение к журналу</div>
+      <div class="sheet-sub">Введите адрес веб-приложения (URL из настроек Google Apps Script) и свой ключ доступа — роль на устройстве определится по ключу автоматически.</div>
+      <div class="form-grid">
+        <label class="field"><span>Адрес веб-приложения (URL)</span>
+          <input id="cn-url" type="text" inputmode="url" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="https://script.google.com/macros/s/…/exec" value="${esc(inv.url || cfg.url || '')}">
+        </label>
+        <label class="field"><span>Ключ доступа</span>
+          <input id="cn-key" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Ключ с листа _keys таблицы" value="${esc(inv.key || cfg.code || '')}">
+        </label>
+      </div>
+      ${(inv.name || inv.section) ? `<div class="hint" id="cn-invite-info">Приглашение: ${esc(inv.name || '—')}${inv.section ? ' · участок: ' + esc(inv.section) : ''}</div>` : ''}
+      <details class="cn-details">
+        <summary>Вставить ссылку-приглашение</summary>
+        <label class="field"><span>Ссылка-приглашение (из QR или сообщения)</span>
+          <textarea id="cn-invite" class="cn-invite" rows="2" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="https://…/#/join?u=…&amp;k=…&amp;n=…&amp;s=…"></textarea>
+        </label>
+        <button type="button" class="btn" id="cn-invite-apply">${ic('check')}Заполнить по ссылке</button>
+      </details>
+      <div class="sheet-error" id="cn-error"></div>
+      <div class="sheet-actions${required ? ' single' : ''}">
+        ${required ? '' : '<button type="button" class="btn" id="cn-cancel">Отмена</button>'}
+        <button type="button" class="btn btn-primary" id="cn-ok">${ic('cloud')}Подключиться</button>
+      </div>
+      <button type="button" class="btn btn-ghost btn-block" id="cn-local">Работать без синхронизации</button>
+      <div class="hint">Без синхронизации данные хранятся только на этом устройстве; роль и PIN задаются вручную.</div>
+    `);
+    const err = sheet.querySelector('#cn-error');
+    const setErr = (m) => { if (err) err.textContent = m || ''; };
+
+    const invApply = sheet.querySelector('#cn-invite-apply');
+    if (invApply) invApply.addEventListener('click', () => {
+      const parsed = parseInviteLink(sheet.querySelector('#cn-invite').value);
+      if (!parsed) { setErr('Не удалось разобрать ссылку-приглашение'); return; }
+      sheet.querySelector('#cn-url').value = parsed.url;
+      sheet.querySelector('#cn-key').value = parsed.key;
+      ui.pendingInvite = { name: parsed.name, section: parsed.section };
+      setErr('');
+      toast('Ссылка разобрана — нажмите «Подключиться»');
+    });
+
+    const cancel = sheet.querySelector('#cn-cancel');
+    if (cancel) cancel.addEventListener('click', closeConnOverlay);
+
+    const localBtn = sheet.querySelector('#cn-local');
+    if (localBtn) localBtn.addEventListener('click', () => {
+      closeConnOverlay();
+      if (!ui.role) openRoleSheet(true);
+    });
+
+    const okBtn = sheet.querySelector('#cn-ok');
+    okBtn.addEventListener('click', async () => {
+      const url = (sheet.querySelector('#cn-url').value || '').trim();
+      const key = (sheet.querySelector('#cn-key').value || '').trim();
+      if (!url || !key) { setErr('Укажите адрес веб-приложения и ключ доступа'); return; }
+      if (!/^https?:\/\//i.test(url)) { setErr('Адрес должен начинаться с https://'); return; }
+      setErr('');
+      const prev = Sync.getConfig();
+      const prevHtml = okBtn.innerHTML;
+      okBtn.disabled = true;
+      okBtn.innerHTML = 'Подключение…';
+      try {
+        Sync.setConfig(url, key);
+        await Sync.syncNow();
+        okBtn.disabled = false;
+        okBtn.innerHTML = prevHtml;
+        closeConnOverlay();
+        const invNow = ui.pendingInvite || {};
+        ui.pendingInvite = null;
+        const prof = getProfile();
+        const prefill = {
+          name: prof.name || invNow.name || '',
+          sectionName: prof.sectionName || invNow.section || ''
+        };
+        if (!prof.name || invNow.name || invNow.section) {
+          openProfileSheet({ first: true, prefill: prefill });
+        }
+      } catch (e2) {
+        okBtn.disabled = false;
+        okBtn.innerHTML = prevHtml;
+        if (prev.url || prev.code) Sync.setConfig(prev.url, prev.code);
+        else if (Sync.clearConfig) Sync.clearConfig();
+        setErr('Не удалось подключиться: ' + ((e2 && e2.message) ? e2.message : 'ошибка'));
+      }
+    });
+
+    const firstInput = sheet.querySelector(inv.key ? '#cn-ok' : (inv.url ? '#cn-key' : '#cn-url'));
+    if (firstInput && firstInput.focus && !required) setTimeout(() => { try { firstInput.focus(); } catch (e) { /* ignore */ } }, 60);
+  }
+
+  /* Профиль: имя (ФИО/ник) и участок. first=true — шаг онбординга после подключения */
+  function openProfileSheet(opts) {
+    opts = opts || {};
+    const prof = getProfile();
+    const cur = opts.prefill || { name: prof.name || '', sectionName: prof.sectionName || '' };
+    const curName = String(cur.name || '');
+    const curSec = String(cur.sectionName || '');
+    const secList = state.sections.slice();
+    const hasSec = secList.some((s) => s.name === curSec);
+    const secOptions = ['<option value="">— не выбран —</option>']
+      .concat(secList.map((s) => `<option value="${esc(s.name)}"${curSec === s.name ? ' selected' : ''}>${esc(s.name)}</option>`))
+      .join('')
+      + ((curSec && !hasSec) ? `<option value="${esc(curSec)}" selected>${esc(curSec)}</option>` : '');
+    const sheet = openConnOverlay(`
+      <div class="sheet-title">${ic('user', 'ic-sm')}${opts.first ? 'Ваши данные' : 'Имя и участок'}</div>
+      <div class="sheet-sub">Имя подставляется в новые записи и комментарии, участок — по умолчанию в форме записи. Администратор видит их в разделе «Пользователи».</div>
+      <div class="form-grid">
+        <label class="field"><span>Имя (ФИО или ник)</span>
+          <input id="pf-name" type="text" autocomplete="name" placeholder="Например: Иванов И.И." value="${esc(curName)}">
+        </label>
+        <label class="field"><span>Участок</span>
+          <select id="pf-section">${secOptions}</select>
+        </label>
+      </div>
+      <div class="sheet-error" id="pf-error"></div>
+      <div class="sheet-actions${opts.first ? ' single' : ''}">
+        ${opts.first ? '' : '<button type="button" class="btn" id="pf-cancel">Отмена</button>'}
+        <button type="button" class="btn btn-primary" id="pf-ok">${ic('save')}${opts.first ? 'Готово' : 'Сохранить'}</button>
+      </div>
+      ${opts.first ? '<button type="button" class="btn btn-ghost btn-block" id="pf-skip">Пропустить</button>' : ''}
+    `);
+    const finish = (saved) => {
+      closeConnOverlay();
+      if (saved) {
+        if (window.Sync && Sync.isConfigured()) Sync.syncNow().catch(() => { /* не критично */ });
+        onRoute();
+      } else if (!ui.role && !keyMode()) {
+        openRoleSheet(true);
+      }
+    };
+    const save = () => {
+      const name = (sheet.querySelector('#pf-name').value || '').trim();
+      const sectionName = (sheet.querySelector('#pf-section').value || '').trim();
+      const p = getProfile();
+      p.name = name;
+      p.sectionName = sectionName;
+      const sec = state.sections.find((s) => s.name === sectionName);
+      p.sectionId = sec ? sec.id : '';
+      saveProfile(p);
+      if (name) { try { localStorage.setItem(LS_AUTHOR, name); } catch (e) { /* ignore */ } }
+      if (ui.add) {
+        if (name) ui.add.author = name;
+        if (sec && !ui.add.sectionId) ui.add.sectionId = sec.id;
+      }
+      toast('Сохранено');
+      finish(true);
+    };
+    sheet.querySelector('#pf-ok').addEventListener('click', save);
+    const pc = sheet.querySelector('#pf-cancel');
+    if (pc) pc.addEventListener('click', closeConnOverlay);
+    const ps = sheet.querySelector('#pf-skip');
+    if (ps) ps.addEventListener('click', () => finish(false));
+    sheet.querySelectorAll('input').forEach((inp) => inp.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') { e.preventDefault(); save(); }
+    }));
+  }
+
+  /* Карточка аккаунта (кнопка роли в шапке в режиме ключа): информация, без смены роли */
+  function openAccountSheet() {
+    const st = (window.Sync && Sync.getStatus) ? Sync.getStatus() : {};
+    const cfg = (window.Sync && Sync.getConfig) ? Sync.getConfig() : { url: '', code: '' };
+    const prof = getProfile();
+    const role = ui.role || st.role || '';
+    const sheet = openConnOverlay(`
+      <div class="sheet-title">${ic(ROLE_ICON[role] || 'user', 'ic-sm')}${esc(ROLE_LABEL[role] || 'Профиль')}</div>
+      <div class="sheet-sub">Роль на устройстве определяется ключом доступа. Чтобы сменить роль, администратор меняет её в разделе «Пользователи» — устройство получит новый личный ключ при следующей синхронизации.</div>
+      <div class="card acc-card">
+        <div class="hint">${esc(prof.name || 'Имя не указано')}${prof.sectionName ? ' · ' + esc(prof.sectionName) : ''}</div>
+        <div class="hint">${cfg.url ? 'Подключено: ' + esc(cfg.url) : 'Синхронизация не настроена'}</div>
+      </div>
+      <button type="button" class="btn btn-block" id="acc-profile">${ic('user')}Имя и участок</button>
+      <button type="button" class="btn btn-block" id="acc-key">${ic('cloud')}Изменить ключ / адрес</button>
+      <button type="button" class="btn btn-ghost btn-block" id="acc-cancel">Закрыть</button>
+    `);
+    sheet.querySelector('#acc-profile').addEventListener('click', () => { closeConnOverlay(); openProfileSheet(); });
+    sheet.querySelector('#acc-key').addEventListener('click', () => { closeConnOverlay(); openConnectSheet(false); });
+    sheet.querySelector('#acc-cancel').addEventListener('click', closeConnOverlay);
+  }
 
   /* ---------- Бейджи и карточка записи ---------- */
   function typeBadge(t) { return `<span class="badge type-${esc(t)}">${esc(TYPE_LABEL[t] || t)}</span>`; }
@@ -426,10 +710,11 @@
 
   /* ---------- Новая запись ---------- */
   function newAddState() {
-    let author = '';
-    try { author = localStorage.getItem(LS_AUTHOR) || ''; } catch (e) { /* ignore */ }
+    const prof = getProfile();
+    let author = profileName() || storedAuthor();
+    const secOk = prof.sectionId && state.sections.some((s) => s.id === prof.sectionId);
     return {
-      sectionId: '', cabinetId: '',
+      sectionId: secOk ? prof.sectionId : '', cabinetId: '',
       newSectionName: '', newCabCode: '',
       location: '', type: 'accident', severity: 'medium',
       description: '', solution: '', photos: [], author: author
@@ -987,8 +1272,7 @@
         const text = input.value.trim();
         if (!text) return;
         r.comments = r.comments || [];
-        let author = '';
-        try { author = localStorage.getItem(LS_AUTHOR) || ''; } catch (e) { /* ignore */ }
+        const author = profileName() || storedAuthor();
         r.comments.push({ at: Date.now(), text: text, author: author });
         r.updatedAt = Date.now();
         await DB.put('records', r);
@@ -1690,6 +1974,22 @@
     if (line) line.textContent = syncStatusText(st);
     const nowBtn = document.getElementById('btn-sync-now');
     if (nowBtn) nowBtn.disabled = !st.configured;
+    applyRoleFromKey(st);
+  }
+
+  /* Роль в режиме синхронизации приходит с сервера вместе с ответом ключа:
+     применяем её к интерфейсу, если она изменилась (первый вход, смена роли админом). */
+  function applyRoleFromKey(st) {
+    if (!st || !st.configured || !st.role) return;
+    if (ui.role === st.role) return;
+    ui.role = st.role;
+    try { localStorage.setItem(LS_ROLE, st.role); } catch (e) { /* ignore */ }
+    updateRoleButton();
+    const shell = document.getElementById('app-shell');
+    if (shell) {
+      try { onRoute(); } catch (e) { /* ignore */ }
+    }
+    toast('Роль по ключу: ' + (ROLE_LABEL[st.role] || st.role));
   }
 
   /* После синхронизации: перечитать базу и обновить текущий экран.
@@ -1714,6 +2014,7 @@
   function initSync() {
     if (!window.Sync) return;
     Sync.onStatus(onSyncStatus);
+    if (typeof Sync.onNotice === 'function') Sync.onNotice((text) => { if (text) toast(text); });
     Sync.onData(async () => {
       await reloadAll();
       if (!canAutoRerender()) return;
@@ -1776,6 +2077,8 @@
 
         ${syncCardHtml()}
 
+        ${isAdmin() ? quickConnectCardHtml() : ''}
+
         <div class="card">
           <div class="section-title">Установка на телефон</div>
           <div class="hint">Откройте страницу в браузере телефона → меню → «Установить приложение» или «На экран „Домой“». После установки приложение работает без интернета.</div>
@@ -1796,9 +2099,260 @@
         toast('Настройки синхронизации сохранены');
         doManualSync();
       });
+      const qcBtn = document.getElementById('qc-make');
+      if (qcBtn) qcBtn.addEventListener('click', makeQuickConnect);
+      const qcCopy = document.getElementById('qc-copy');
+      if (qcCopy) qcCopy.addEventListener('click', copyInviteLink);
+      if (ui.qc && ui.qc.link) drawQrForLink(ui.qc.link);
     }
     const syncNowBtn = document.getElementById('btn-sync-now');
     if (syncNowBtn) syncNowBtn.addEventListener('click', doManualSync);
+  }
+
+  /* ---------- Быстрое подключение (администратор) ---------- */
+  function quickConnectCardHtml() {
+    if (!window.Sync) return '';
+    const cfg = Sync.getConfig();
+    if (!cfg.url) return '';
+    const qc = ui.qc || { key: '', name: profileName(), sectionId: '', link: '' };
+    const secOptions = ['<option value="">— не указан —</option>']
+      .concat(state.sections.map((s) =>
+        `<option value="${esc(s.id)}"${qc.sectionId === s.id ? ' selected' : ''}>${esc(s.name)}</option>`))
+      .join('');
+    return `
+        <div class="card form-grid" id="qc-card">
+          <div class="section-title">${ic('qr', 'ic-sm')}Быстрое подключение сотрудника</div>
+          <div class="hint">Создайте приглашение: сотрудник наводит камеру телефона на QR (или открывает ссылку) — приложение подставит адрес и ключ, останется нажать «Подключиться».</div>
+          <label class="field"><span>Ключ доступа для сотрудника</span>
+            <input id="qc-key" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Ключ с листа _keys (например, ключ роли operator)" value="${esc(qc.key)}">
+          </label>
+          <label class="field"><span>Имя сотрудника</span>
+            <input id="qc-name" type="text" autocomplete="off" placeholder="Например: Иванов И.И." value="${esc(qc.name)}">
+          </label>
+          <label class="field"><span>Участок</span>
+            <select id="qc-section">${secOptions}</select>
+          </label>
+          <button type="button" class="btn btn-primary" id="qc-make">${ic('qr')}Создать QR-приглашение</button>
+          <div id="qc-result" class="qc-result"${qc.link ? '' : ' hidden'}>
+            <canvas id="qc-qr" class="qc-qr"></canvas>
+            <div class="hint">Ссылка-приглашение (можно отправить в мессенджере):</div>
+            <div class="qc-link" id="qc-link">${esc(qc.link)}</div>
+            <button type="button" class="btn" id="qc-copy">${ic('clipboard')}Скопировать ссылку</button>
+          </div>
+          <div class="sheet-error" id="qc-error"></div>
+        </div>`;
+  }
+
+  function makeQuickConnect() {
+    const err = document.getElementById('qc-error');
+    if (err) err.textContent = '';
+    const key = (document.getElementById('qc-key').value || '').trim();
+    const name = (document.getElementById('qc-name').value || '').trim();
+    const secId = (document.getElementById('qc-section').value || '');
+    const cfg = Sync.getConfig();
+    if (!cfg.url) { if (err) err.textContent = 'Сначала сохраните адрес синхронизации'; return; }
+    if (!key) { if (err) err.textContent = 'Укажите ключ доступа для сотрудника'; return; }
+    const sec = state.sections.find((s) => s.id === secId);
+    const link = buildInviteLink({ url: cfg.url, key: key, name: name, section: sec ? sec.name : '' });
+    ui.qc = { key: key, name: name, sectionId: secId, link: link };
+    const res = document.getElementById('qc-result');
+    if (res) res.hidden = false;
+    const linkEl = document.getElementById('qc-link');
+    if (linkEl) linkEl.textContent = link;
+    drawQrForLink(link);
+  }
+
+  function drawQrForLink(link) {
+    const cv = document.getElementById('qc-qr');
+    const err = document.getElementById('qc-error');
+    if (!cv || !window.FJQR) return;
+    try {
+      FJQR.toCanvas(cv, link, { quiet: 4, scale: 4 });
+      cv.style.display = '';
+    } catch (e) {
+      cv.style.display = 'none';
+      if (err) err.textContent = 'Слишком длинные данные для QR (' + link.length + ' симв.) — сократите имя или отправьте ссылку текстом.';
+    }
+  }
+
+  async function copyInviteLink() {
+    const link = ui.qc && ui.qc.link;
+    if (!link) return;
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(link);
+        toast('Ссылка скопирована');
+        return;
+      }
+    } catch (e) { /* запасной способ ниже */ }
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = link;
+      ta.style.position = 'fixed';
+      ta.style.opacity = '0';
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand('copy');
+      document.body.removeChild(ta);
+      toast('Ссылка скопирована');
+    } catch (e2) {
+      toast('Не удалось скопировать — выделите ссылку вручную');
+    }
+  }
+
+  /* ---------- Переход по ссылке-приглашению (#/join?u=…&k=…&n=…&s=…) ---------- */
+  function renderJoin(query) {
+    const inv = {
+      url: String(query.get('u') || '').trim(),
+      key: String(query.get('k') || '').trim(),
+      name: String(query.get('n') || '').trim(),
+      section: String(query.get('s') || '').trim()
+    };
+    if (!inv.url || !inv.key) {
+      toast('Ссылка-приглашение неполная');
+      window.location.hash = '#/journal';
+      return;
+    }
+    if (keyMode() && ui.role) {
+      const cfg = Sync.getConfig();
+      if (cfg.url === inv.url && cfg.code === inv.key) { window.location.hash = '#/journal'; return; }
+      if (!confirm('На устройстве уже настроено подключение. Заменить на новое из ссылки?')) {
+        window.location.hash = '#/journal';
+        return;
+      }
+    }
+    renderJournal();
+    openConnectSheet(!(keyMode() && ui.role), inv);
+  }
+
+  /* ---------- Пользователи (администратор): устройства, роли, блокировка, ключи ---------- */
+  function agoText(ts) {
+    if (!ts) return '—';
+    const diff = Date.now() - ts;
+    if (diff < 60000) return 'только что';
+    if (diff < 3600000) return Math.floor(diff / 60000) + ' мин назад';
+    if (diff < 86400000) return Math.floor(diff / 3600000) + ' ч назад';
+    return fmtDateTime(ts);
+  }
+
+  function renderUsers() {
+    setActiveNav('users');
+    setSub('Пользователи', '');
+    if (!isAdmin()) {
+      app.innerHTML = `<section class="screen">${emptyState('lock', 'Только для администратора', 'Раздел «Пользователи» доступен с ключом администратора.')}</section>`;
+      return;
+    }
+    if (!keyMode()) {
+      app.innerHTML = `<section class="screen"><div class="card">
+        <div class="section-title">${ic('users', 'ic-sm')}Пользователи</div>
+        <div class="hint">Список устройств появится после подключения синхронизации с Google Таблицей (Сводка → «Синхронизация» или «Быстрое подключение»).</div>
+      </div></section>`;
+      return;
+    }
+    const u = ui.users;
+    let body = '';
+    if (u.loading) body = '<div class="card"><div class="hint">Загрузка списка устройств…</div></div>';
+    else if (u.error) body = `<div class="card"><div class="sheet-error">${esc(u.error)}</div></div>`;
+    else if (u.users) body = usersListHtml(u);
+    else body = '<div class="card"><div class="hint">Загрузка…</div></div>';
+    app.innerHTML = `<section class="screen">
+      <div class="card form-grid">
+        <div class="section-title">${ic('users', 'ic-sm')}Устройства сотрудников</div>
+        <div class="hint">Список заполняется, когда устройства синхронизируются. Смена роли создаёт устройству новый личный ключ — он придёт при следующей синхронизации. «Отключить» запрещает синхронизацию с этого устройства.</div>
+        <button type="button" class="btn" id="users-refresh">${ic('refresh')}Обновить список</button>
+      </div>
+      ${body}
+    </section>`;
+    const rb = document.getElementById('users-refresh');
+    if (rb) rb.addEventListener('click', () => { ui.users = { loading: false, error: '', users: null, keys: null }; loadUsers(); });
+    wireUsersHandlers();
+    if (!u.loading && !u.users) loadUsers();
+  }
+
+  async function loadUsers() {
+    if (!window.Sync || !Sync.isConfigured()) return;
+    ui.users.loading = true;
+    ui.users.error = '';
+    const r = parseRoute();
+    if ((r.parts[0] || '') === 'users') renderUsers();
+    try {
+      const res = await Sync.usersList();
+      ui.users = { loading: false, error: '', users: res.users || [], keys: res.keys || [] };
+    } catch (err) {
+      ui.users = {
+        loading: false,
+        error: 'Не удалось загрузить: ' + ((err && err.message) ? err.message : 'ошибка'),
+        users: null, keys: null
+      };
+    }
+    const r2 = parseRoute();
+    if ((r2.parts[0] || '') === 'users') renderUsers();
+  }
+
+  function usersListHtml(u) {
+    const myId = (window.Sync && Sync.getDeviceId) ? Sync.getDeviceId() : '';
+    const users = u.users || [];
+    const cards = users.map((d) => {
+      const role = d.role || '';
+      const opt = (v) => `<option value="${v}"${role === v ? ' selected' : ''}>${ROLE_LABEL[v]}</option>`;
+      return `<div class="card user-card${d.blocked ? ' blocked' : ''}" data-device="${esc(d.deviceId)}">
+        <div class="user-head">
+          <div class="user-name">${esc(d.name || 'Без имени')}${d.deviceId === myId ? ' <span class="badge">это устройство</span>' : ''}</div>
+          <div class="user-role">${esc(ROLE_LABEL[role] || role || '—')}${d.pendingRole ? ' <span class="badge">новый ключ</span>' : ''}${d.blocked ? ' <span class="badge sev-high">отключено</span>' : ''}</div>
+        </div>
+        <div class="hint">${esc(d.section || 'участок не указан')} · ключ: ${esc(d.keyName || '—')}</div>
+        <div class="hint">${esc(d.platform || '—')}${d.appVersion ? ' · v' + esc(d.appVersion) : ''} · был(а): ${esc(agoText(d.lastSeen))}</div>
+        <div class="user-actions">
+          <select class="user-role-sel" data-role-sel>${opt('operator')}${opt('executor')}${opt('admin')}</select>
+          <button type="button" class="btn" data-role-apply="${esc(d.deviceId)}">${ic('check')}Сменить роль</button>
+          <button type="button" class="btn${d.blocked ? '' : ' btn-danger'}" data-block="${esc(d.deviceId)}" data-blocked="${d.blocked ? '1' : '0'}">${ic(d.blocked ? 'lock-open' : 'lock')}${d.blocked ? 'Разблокировать' : 'Отключить'}</button>
+        </div>
+      </div>`;
+    }).join('');
+    const keys = (u.keys || []).map((k) => `<div class="key-row">
+        <span class="key-val">${esc(k.key)}</span>
+        <span class="hint">${esc(ROLE_LABEL[k.role] || k.role)}${k.name ? ' · ' + esc(k.name) : ''}${k.active === false ? ' · отключён' : ''}</span>
+      </div>`).join('');
+    return `${users.length ? cards : '<div class="card"><div class="hint">Пока никто не синхронизировался. Отправьте сотруднику QR-приглашение (Сводка → «Быстрое подключение»).</div></div>'}
+      <div class="card">
+        <div class="section-title">${ic('lock', 'ic-sm')}Ключи доступа (лист _keys)</div>
+        ${keys || '<div class="hint">Ключей нет.</div>'}
+        <div class="hint">Смена роли создаёт новый персональный ключ на листе _keys. Ненужные ключи можно отключить в таблице (колонка active = FALSE).</div>
+      </div>`;
+  }
+
+  function wireUsersHandlers() {
+    document.querySelectorAll('[data-role-apply]').forEach((b) => b.addEventListener('click', async () => {
+      const id = b.getAttribute('data-role-apply');
+      const card = b.closest('.user-card');
+      const sel = card ? card.querySelector('[data-role-sel]') : null;
+      const role = sel ? sel.value : '';
+      if (!role) return;
+      b.disabled = true;
+      try {
+        await Sync.userSetRole(id, role);
+        toast('Роль изменена: ' + ROLE_LABEL[role] + ' — устройство получит новый ключ при синхронизации');
+        await loadUsers();
+      } catch (err) {
+        toast('Не удалось: ' + ((err && err.message) ? err.message : 'ошибка'));
+        b.disabled = false;
+      }
+    }));
+    document.querySelectorAll('[data-block]').forEach((b) => b.addEventListener('click', async () => {
+      const id = b.getAttribute('data-block');
+      const blocked = b.getAttribute('data-blocked') === '1';
+      const next = !blocked;
+      if (next && !confirm('Отключить это устройство? Синхронизация с ним будет запрещена до разблокировки.')) return;
+      b.disabled = true;
+      try {
+        await Sync.userSetBlocked(id, next);
+        toast(next ? 'Устройство отключено' : 'Устройство разблокировано');
+        await loadUsers();
+      } catch (err) {
+        toast('Не удалось: ' + ((err && err.message) ? err.message : 'ошибка'));
+        b.disabled = false;
+      }
+    }));
   }
 
   /* ---------- Экспорт / импорт ---------- */
@@ -2017,16 +2571,32 @@
     });
     document.getElementById('lightbox').addEventListener('click', closeLightbox);
 
+    /* Профиль: переносим старое имя автора (fj_author) в профиль */
+    try {
+      const p0 = getProfile();
+      if (!p0.name) {
+        const a0 = storedAuthor();
+        if (a0) { p0.name = a0; saveProfile(p0); }
+      }
+    } catch (e) { /* ignore */ }
+
     ui.role = getStoredRole();
+    if (keyMode()) {
+      const st0 = Sync.getStatus();
+      if (st0.role) ui.role = st0.role;
+    }
     updateRoleButton();
-    document.getElementById('role-toggle').addEventListener('click', () => openRoleSheet(false));
+    document.getElementById('role-toggle').addEventListener('click', () => {
+      if (keyMode()) openAccountSheet(); else openRoleSheet(false);
+    });
 
     const syncBtn = document.getElementById('sync-indicator');
     if (syncBtn) syncBtn.addEventListener('click', doManualSync);
 
     registerServiceWorker();
     onRoute();
-    if (!ui.role) openRoleSheet(true);
+    const connOv = document.getElementById('conn-overlay');
+    if (!keyMode() && !ui.role && !(connOv && connOv.classList.contains('open'))) openConnectSheet(true);
     initSync();
   }
 

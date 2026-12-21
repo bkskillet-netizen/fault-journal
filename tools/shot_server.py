@@ -12,6 +12,7 @@ import sys
 import threading
 import time
 import urllib.parse
+import uuid
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), '..'))
 
@@ -28,7 +29,8 @@ MOCK_KEYS = {
 MOCK_RECORD_FROZEN = ['id', 'createdAt', 'sectionId', 'sectionName', 'cabinetId', 'cabinetCode',
                       'location', 'type', 'severity', 'description', 'author', 'photos']
 _mock_lock = threading.Lock()
-_mock_state = {'srv': 0, 'stores': {s: {} for s in MOCK_STORES}}
+_mock_state = {'srv': 0, 'stores': {s: {} for s in MOCK_STORES},
+               'keys': dict(MOCK_KEYS), 'devices': {}}
 
 
 def _mock_now():
@@ -41,6 +43,52 @@ def _mock_reset():
     with _mock_lock:
         _mock_state['srv'] = 0
         _mock_state['stores'] = {s: {} for s in MOCK_STORES}
+        _mock_state['keys'] = dict(MOCK_KEYS)
+        _mock_state['devices'] = {}
+
+
+def _mock_action(action, payload):
+    """Действия администратора (users_list / user_set_role / user_set_blocked)."""
+    with _mock_lock:
+        st = _mock_state
+        if action == 'users_list':
+            users = []
+            for row in st['devices'].values():
+                users.append({
+                    'deviceId': row['deviceId'], 'name': row.get('name', ''),
+                    'section': row.get('section', ''), 'role': row.get('role', ''),
+                    'keyName': row.get('keyName', ''), 'platform': row.get('platform', ''),
+                    'appVersion': row.get('appVersion', ''), 'firstSeen': row.get('firstSeen', 0),
+                    'lastSeen': row.get('lastSeen', 0), 'blocked': bool(row.get('blocked')),
+                    'pendingRole': bool(row.get('newKey')),
+                })
+            keys = [{'key': k, 'role': inf.get('role', ''), 'name': inf.get('name', ''), 'active': True}
+                    for k, inf in st['keys'].items()]
+            keys.sort(key=lambda x: x['key'])
+            return {'ok': True, 'users': users, 'keys': keys, 'serverTime': int(time.time() * 1000)}
+
+        if action == 'user_set_role':
+            did = str(payload.get('deviceId') or '')
+            role = str(payload.get('role') or '')
+            if role not in ('admin', 'executor', 'operator'):
+                return {'ok': False, 'error': 'bad_request'}
+            row = st['devices'].get(did)
+            if not row:
+                return {'ok': False, 'error': 'device_not_found'}
+            nk = uuid.uuid4().hex[:16]
+            who = (row.get('name') or '').strip() or 'Пользователь'
+            st['keys'][nk] = {'role': role, 'name': who}
+            row['role'] = role
+            row['newKey'] = nk
+            return {'ok': True, 'role': role}
+        if action == 'user_set_blocked':
+            did = str(payload.get('deviceId') or '')
+            row = st['devices'].get(did)
+            if not row:
+                return {'ok': False, 'error': 'device_not_found'}
+            row['blocked'] = bool(payload.get('blocked'))
+            return {'ok': True, 'blocked': row['blocked']}
+        return {'ok': False, 'error': 'bad_request'}
 
 
 def _norm_val(v):
@@ -81,16 +129,58 @@ def _mock_can_apply(role, store, existing, item):
 def _mock_handle(payload):
     if not isinstance(payload, dict):
         return {'ok': False, 'error': 'bad_request'}
-    info = MOCK_KEYS.get(payload.get('code'))
+    with _mock_lock:
+        info = _mock_state['keys'].get(payload.get('code'))
     if not info:
         return {'ok': False, 'error': 'bad_code'}
     role = info['role']
+    action = payload.get('action')
+    if action:
+        if role != 'admin':
+            return {'ok': False, 'error': 'forbidden'}
+        return _mock_action(action, payload)
     since = payload.get('since')
     changes_in = payload.get('changes') or {}
     rejected = []
+    code = payload.get('code')
     with _mock_lock:
         st = _mock_state
         stores = st['stores']
+        # учёт устройства (как trackDevice в Code.gs)
+        dev = None
+        client = payload.get('client')
+        if isinstance(client, dict) and client.get('id'):
+            did = str(client.get('id'))
+            now = int(time.time() * 1000)
+            row = st['devices'].get(did)
+            if row is None:
+                row = {
+                    'deviceId': did, 'name': str(client.get('name') or ''),
+                    'section': str(client.get('section') or ''), 'key': code, 'role': role,
+                    'keyName': info.get('name', ''), 'platform': str(client.get('platform') or ''),
+                    'appVersion': str(client.get('appVersion') or ''),
+                    'firstSeen': now, 'lastSeen': now, 'blocked': False, 'newKey': '',
+                }
+                st['devices'][did] = row
+            else:
+                nm = str(client.get('name') or '').strip()
+                sec = str(client.get('section') or '').strip()
+                if nm:
+                    row['name'] = nm
+                if sec:
+                    row['section'] = sec
+                row['key'] = code
+                if not row.get('newKey'):
+                    row['role'] = role
+                row['keyName'] = info.get('name', '')
+                if client.get('platform'):
+                    row['platform'] = str(client.get('platform'))
+                if client.get('appVersion'):
+                    row['appVersion'] = str(client.get('appVersion'))
+                row['lastSeen'] = now
+            dev = row
+            if row.get('blocked'):
+                return {'ok': False, 'error': 'device_blocked'}
         for store in MOCK_STORES:
             items = changes_in.get(store) or []
             if not isinstance(items, list):
@@ -119,13 +209,26 @@ def _mock_handle(payload):
                     rows.append(dict(row))
             out[store] = rows
         server_time = max(int(time.time() * 1000), st['srv'])
-        return {'ok': True, 'serverTime': server_time, 'changes': out,
+        resp = {'ok': True, 'serverTime': server_time, 'changes': out,
                 'rejected': rejected, 'role': role, 'name': info['name']}
+        if dev and dev.get('newKey') and dev['newKey'] != code:
+            nk = dev['newKey']
+            ninfo = st['keys'].get(nk)
+            if ninfo:
+                resp['newKey'] = nk
+                resp['newRole'] = ninfo['role']
+                dev['newKey'] = ''
+        return resp
 
 
 def _mock_dump():
     with _mock_lock:
-        return {'ok': True, 'stores': {s: list(_mock_state['stores'][s].values()) for s in MOCK_STORES}}
+        return {
+            'ok': True,
+            'stores': {s: list(_mock_state['stores'][s].values()) for s in MOCK_STORES},
+            'devices': list(_mock_state['devices'].values()),
+            'keys': dict(_mock_state['keys']),
+        }
 
 
 WRAPPER = """<!doctype html>

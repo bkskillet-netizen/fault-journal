@@ -226,6 +226,9 @@
         'nk=' + newKeyVal + ' keys=' + Object.keys(d2.keys || {}).length);
       await waitFor(function () { var c = D.querySelector('.user-card'); return c && c.textContent.indexOf('новый ключ') !== -1; }, 5000, 'pending badge');
       check('9b. users card shows «новый ключ» badge', true);
+      var audRole = (d2.audit || []).filter(function (x) { return x.op === 'set_role:executor' && x.id === devId; });
+      check('9c. audit log records admin role change', audRole.length === 1 && audRole[0].keyName === 'Администратор' && audRole[0].role === 'admin',
+        JSON.stringify(audRole).slice(0, 160));
 
       /* доставка нового ключа этому же устройству при следующей синхронизации */
       await W.Sync.syncNow();
@@ -246,9 +249,12 @@
       await waitFor(function () { return W.Sync.getStatus().role === 'admin'; }, 5000, 'admin for block');
       await waitFor(function () { return !!D.querySelector('.user-card'); }, 8000, 'users list for block');
       D.querySelector('[data-block]').click();
-      await waitDump(function (d) { var r = devRow(d, devId); return r && r.blocked === true; }, 8000, 'blocked true');
+      var dBlock = await waitDump(function (d) { var r = devRow(d, devId); return r && r.blocked === true; }, 8000, 'blocked true');
       await waitFor(function () { var c = D.querySelector('.user-card'); return c && c.textContent.indexOf('отключено') !== -1; }, 5000, 'blocked badge');
       check('11. block device: server row blocked, card shows «отключено»', true);
+      var audBlock = (dBlock.audit || []).filter(function (x) { return x.op === 'block' && x.id === devId; });
+      check('11a. audit log records block action', audBlock.length === 1 && audBlock[0].keyName === 'Администратор',
+        JSON.stringify(audBlock).slice(0, 160));
       var blockedErr = '';
       try { await W.Sync.syncNow(); } catch (e3) { blockedErr = (e3 && e3.message) ? e3.message : String(e3); }
       check('11b. blocked device sync rejected with clear message', blockedErr.indexOf('отключено администратором') !== -1, 'err=' + blockedErr);

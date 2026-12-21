@@ -149,6 +149,12 @@
         'sent=' + res.sent + ' recv=' + res.recv);
       check('9. photos not sent to table', !!mRec && Array.isArray(mRec.photos) && mRec.photos.length === 0);
       check('10. pending cleared after push', W.Sync.pendingCount() === 0);
+      var devA = W.Sync.getDeviceId();
+      var audA = dump.audit || [];
+      check('10b. audit log records applied changes (key, role, device, op)',
+        audA.length === 3
+        && audA.every(function (x) { return x.keyName === 'Администратор' && x.role === 'admin' && x.deviceId === devA && x.op === 'create'; }),
+        JSON.stringify(audA).slice(0, 200));
       check('11. summary status line updated',
         D.getElementById('sync-status-line').textContent.indexOf('Синхронизировано') !== -1,
         D.getElementById('sync-status-line').textContent);
@@ -316,6 +322,10 @@
       mE = recById(mockStore(dump, 'records'), recE.id);
       var eLocal = recById(await W.DB.getAll('records'), recE.id);
       check('32. executor delete rejected, record restored locally', res.rejected === 1 && !!mE && !mE.deleted && !!eLocal, 'rejected=' + res.rejected);
+      var audRej = (dump.audit || []).filter(function (x) { return x.op === 'rejected' && x.id === recE.id; });
+      check('32b. audit log records rejected attempt with key and role',
+        audRej.length >= 1 && audRej[audRej.length - 1].keyName === 'Исполнитель' && audRej[audRej.length - 1].role === 'executor',
+        JSON.stringify(audRej).slice(0, 200));
 
       eLocal.description = 'ПОДМЕНА ОПИСАНИЯ';
       eLocal.updatedAt = Date.now() + 20;

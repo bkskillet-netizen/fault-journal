@@ -7,6 +7,7 @@
 import http.server
 import json
 import os
+import re
 import socketserver
 import sys
 import threading
@@ -30,7 +31,16 @@ MOCK_RECORD_FROZEN = ['id', 'createdAt', 'sectionId', 'sectionName', 'cabinetId'
                       'location', 'type', 'severity', 'description', 'author', 'photos']
 _mock_lock = threading.Lock()
 _mock_state = {'srv': 0, 'stores': {s: {} for s in MOCK_STORES},
-               'keys': dict(MOCK_KEYS), 'devices': {}}
+               'keys': dict(MOCK_KEYS), 'devices': {}, 'audit': []}
+
+JSONP_CB_RE = re.compile(r'^[A-Za-z_$][A-Za-z0-9_$]*(\.[A-Za-z_$][A-Za-z0-9_$]*)*$')
+
+
+def _audit(at, info, role, device_id, device_name, store, oid, op):
+    """Строка аудита (как auditRow в Code.gs)."""
+    return {'at': at, 'keyName': (info or {}).get('name', ''), 'role': role,
+            'deviceId': device_id, 'deviceName': device_name,
+            'store': store, 'id': oid, 'op': op}
 
 
 def _mock_now():
@@ -45,9 +55,10 @@ def _mock_reset():
         _mock_state['stores'] = {s: {} for s in MOCK_STORES}
         _mock_state['keys'] = dict(MOCK_KEYS)
         _mock_state['devices'] = {}
+        _mock_state['audit'] = []
 
 
-def _mock_action(action, payload):
+def _mock_action(action, info, payload):
     """Действия администратора (users_list / user_set_role / user_set_blocked)."""
     with _mock_lock:
         st = _mock_state
@@ -80,6 +91,7 @@ def _mock_action(action, payload):
             st['keys'][nk] = {'role': role, 'name': who}
             row['role'] = role
             row['newKey'] = nk
+            st['audit'].append(_audit(int(time.time() * 1000), info, 'admin', '', '', '_devices', did, 'set_role:' + role))
             return {'ok': True, 'role': role}
         if action == 'user_set_blocked':
             did = str(payload.get('deviceId') or '')
@@ -87,6 +99,8 @@ def _mock_action(action, payload):
             if not row:
                 return {'ok': False, 'error': 'device_not_found'}
             row['blocked'] = bool(payload.get('blocked'))
+            st['audit'].append(_audit(int(time.time() * 1000), info, 'admin', '', '', '_devices', did,
+                                      'block' if row['blocked'] else 'unblock'))
             return {'ok': True, 'blocked': row['blocked']}
         return {'ok': False, 'error': 'bad_request'}
 
@@ -138,7 +152,7 @@ def _mock_handle(payload):
     if action:
         if role != 'admin':
             return {'ok': False, 'error': 'forbidden'}
-        return _mock_action(action, payload)
+        return _mock_action(action, info, payload)
     since = payload.get('since')
     changes_in = payload.get('changes') or {}
     rejected = []
@@ -146,6 +160,7 @@ def _mock_handle(payload):
     with _mock_lock:
         st = _mock_state
         stores = st['stores']
+        now_ms = int(time.time() * 1000)
         # учёт устройства (как trackDevice в Code.gs)
         dev = None
         client = payload.get('client')
@@ -197,10 +212,15 @@ def _mock_handle(payload):
                             'store': store, 'id': it['id'], 'reason': 'forbidden',
                             'row': dict(cur) if cur is not None else None,
                         })
+                        st['audit'].append(_audit(now_ms, info, role, dev['deviceId'] if dev else '',
+                                                  dev['name'] if dev else '', store, it['id'], 'rejected'))
                         continue
                     row = dict(it)
                     row['srv'] = _mock_now()
                     stores[store][it['id']] = row
+                    op = 'create' if cur is None else ('delete' if it.get('deleted') else 'update')
+                    st['audit'].append(_audit(now_ms, info, role, dev['deviceId'] if dev else '',
+                                              dev['name'] if dev else '', store, it['id'], op))
         out = {}
         for store in MOCK_STORES:
             rows = []
@@ -228,6 +248,7 @@ def _mock_dump():
             'stores': {s: list(_mock_state['stores'][s].values()) for s in MOCK_STORES},
             'devices': list(_mock_state['devices'].values()),
             'keys': dict(_mock_state['keys']),
+            'audit': list(_mock_state['audit']),
         }
 
 
@@ -353,6 +374,8 @@ class Handler(http.server.SimpleHTTPRequestHandler):
             resp = _mock_handle(payload)
             text = json.dumps(resp, ensure_ascii=False)
             cb = qs.get('cb', [''])[0]
+            if cb and not JSONP_CB_RE.match(cb):
+                cb = ''
             if cb:
                 body = (cb + '(' + text + ')').encode('utf-8')
                 ctype = 'application/javascript; charset=utf-8'

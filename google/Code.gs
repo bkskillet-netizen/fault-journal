@@ -61,6 +61,13 @@ var DEVICES_SHEET = '_devices';
 var DEVICE_HEADER = ['deviceId', 'name', 'section', 'key', 'role', 'keyName', 'platform', 'appVersion',
                      'firstSeen', 'lastSeen', 'blocked', 'newKey'];
 
+/* ---------- Аудит (лист _audit): кто, каким ключом и с какого устройства менял данные ----------
+   Append-only журнал. Строка добавляется на каждое принятое или отклонённое изменение,
+   пришедшее через API, и на действия администратора. Клиенты этот лист не читают и не меняют;
+   колонка op: create | update | delete | rejected | set_role:<роль> | block | unblock. */
+var AUDIT_SHEET = '_audit';
+var AUDIT_HEADER = ['at', 'keyName', 'role', 'deviceId', 'deviceName', 'store', 'id', 'op'];
+
 /* ================= HTTP ================= */
 
 function doPost(e) {
@@ -95,7 +102,8 @@ function doGet(e) {
 
 function jsonOut(obj, cb) {
   var text = JSON.stringify(obj);
-  if (cb) {
+  /* имя JSONP-функции — только безопасный идентификатор (иначе отвечаем обычным JSON) */
+  if (cb && /^[A-Za-z_$][A-Za-z0-9_$]*(\.[A-Za-z_$][A-Za-z0-9_$]*)*$/.test(String(cb))) {
     return ContentService.createTextOutput(cb + '(' + text + ')')
       .setMimeType(ContentService.MimeType.JAVASCRIPT);
   }
@@ -110,7 +118,7 @@ function setup() {
   var meta = ensureMeta(ss);
   var code = meta.getRange(2, 2).getValue();
   if (!code) {
-    code = Utilities.getUuid().replace(/-/g, '').slice(0, 12);
+    code = Utilities.getUuid().replace(/-/g, '').slice(0, 16);
     meta.getRange(2, 1).setValue('sync_code');
     meta.getRange(2, 2).setValue(code);
   } else {
@@ -380,6 +388,38 @@ function trackDevice(ss, code, info, client) {
   return { index: values.length, row: created };
 }
 
+/* ================= Аудит: лист _audit ================= */
+
+function ensureAudit(ss) {
+  var sh = ss.getSheetByName(AUDIT_SHEET);
+  if (!sh) {
+    sh = ss.insertSheet(AUDIT_SHEET);
+    sh.getRange(1, 1, 1, AUDIT_HEADER.length).setValues([AUDIT_HEADER]);
+    return sh;
+  }
+  var first = sh.getRange(1, 1, 1, AUDIT_HEADER.length).getValues()[0];
+  var same = true;
+  for (var i = 0; i < AUDIT_HEADER.length; i++) {
+    if (String(first[i]) !== AUDIT_HEADER[i]) { same = false; break; }
+  }
+  if (!same) sh.getRange(1, 1, 1, AUDIT_HEADER.length).setValues([AUDIT_HEADER]);
+  return sh;
+}
+
+/* Строка аудита: at, keyName, role, deviceId, deviceName, store, id, op */
+function auditRow(at, info, role, dev, store, id, op) {
+  var deviceId = (dev && dev.row && dev.row[0]) ? String(dev.row[0]) : '';
+  var deviceName = (dev && dev.row && dev.row[1]) ? String(dev.row[1]) : '';
+  return [at, (info && info.name) ? String(info.name) : '', String(role || ''), deviceId, deviceName,
+          String(store), String(id), String(op)];
+}
+
+function appendAudit(ss, rows) {
+  if (!rows || !rows.length) return;
+  var sh = ensureAudit(ss);
+  sh.getRange(sh.getLastRow() + 1, 1, rows.length, AUDIT_HEADER.length).setValues(rows);
+}
+
 /* ================= Действия администратора (payload.action) ================= */
 
 function handleAction(ss, info, role, payload) {
@@ -389,8 +429,8 @@ function handleAction(ss, info, role, payload) {
   if (!lock.tryLock(20000)) return { ok: false, error: 'busy' };
   try {
     if (action === 'users_list') return actionUsersList(ss);
-    if (action === 'user_set_role') return actionUserSetRole(ss, payload);
-    if (action === 'user_set_blocked') return actionUserSetBlocked(ss, payload);
+    if (action === 'user_set_role') return actionUserSetRole(ss, info, payload);
+    if (action === 'user_set_blocked') return actionUserSetBlocked(ss, info, payload);
     return { ok: false, error: 'bad_request' };
   } finally {
     lock.releaseLock();
@@ -437,7 +477,7 @@ function actionUsersList(ss) {
 }
 
 /* Смена роли устройства: создаём персональный ключ с нужной ролью и отдаём его устройству */
-function actionUserSetRole(ss, payload) {
+function actionUserSetRole(ss, info, payload) {
   var deviceId = String(payload.deviceId || '');
   var target = normRole(payload.role);
   if (!deviceId || !target) return { ok: false, error: 'bad_request' };
@@ -457,10 +497,11 @@ function actionUserSetRole(ss, payload) {
   row[4] = target;
   row[11] = k;
   dsh.getRange(idx + 1, 1, 1, DEVICE_HEADER.length).setValues([row]);
+  appendAudit(ss, [auditRow(Date.now(), info, 'admin', null, '_devices', deviceId, 'set_role:' + target)]);
   return { ok: true, role: target };
 }
 
-function actionUserSetBlocked(ss, payload) {
+function actionUserSetBlocked(ss, info, payload) {
   var deviceId = String(payload.deviceId || '');
   if (!deviceId) return { ok: false, error: 'bad_request' };
   var dsh = ensureDevices(ss);
@@ -471,6 +512,7 @@ function actionUserSetBlocked(ss, payload) {
   }
   if (idx === -1) return { ok: false, error: 'device_not_found' };
   dsh.getRange(idx + 1, 11).setValue(!!payload.blocked);
+  appendAudit(ss, [auditRow(Date.now(), info, 'admin', null, '_devices', deviceId, payload.blocked ? 'block' : 'unblock')]);
   return { ok: true, blocked: !!payload.blocked };
 }
 
@@ -494,6 +536,7 @@ function handle(payload) {
   if (!lock.tryLock(20000)) return { ok: false, error: 'busy' };
   try {
     var codeStr = String(payload.code || '');
+    var auditRows = [];
     var dev = null;
     if (payload.client && payload.client.id) {
       dev = trackDevice(ss, codeStr, info, payload.client);
@@ -530,9 +573,11 @@ function handle(payload) {
           var existing = idx !== undefined ? rowToObj(schema, values[idx]) : null;
           if (!canApply(role, name, existing, it)) {
             rejected.push({ store: name, id: id, reason: 'forbidden', row: existing });
+            auditRows.push(auditRow(nowMs, info, role, dev, name, id, 'rejected'));
             continue;
           }
           var row = schemaToRow(schema, it, nowMs);
+          var op = (idx === undefined) ? 'create' : (it.deleted ? 'delete' : 'update');
           if (idx === undefined) {
             sheet.getRange(values.length + 1, 1, 1, schema.length).setValues([row]);
             values.push(row);
@@ -541,6 +586,7 @@ function handle(payload) {
             sheet.getRange(idx + 1, 1, 1, schema.length).setValues([row]);
             values[idx] = row;
           }
+          auditRows.push(auditRow(nowMs, info, role, dev, name, id, op));
         }
       }
 
@@ -553,6 +599,8 @@ function handle(payload) {
       }
       out[name] = list;
     }
+
+    appendAudit(ss, auditRows);
 
     var serverTime = Date.now();
     if (serverTime < nowMs) serverTime = nowMs;

@@ -18,6 +18,15 @@ ROOT = os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)), 
 # ---------- Мок синхронизации (тот же протокол, что у google/Code.gs) ----------
 MOCK_SYNC_CODE = 'test-code'
 MOCK_STORES = ('sections', 'cabinets', 'records')
+# Ключи ролей (как лист _keys в Code.gs): ключ -> роль/имя
+MOCK_KEYS = {
+    'test-code': {'role': 'admin', 'name': 'Администратор'},
+    'test-executor': {'role': 'executor', 'name': 'Исполнитель'},
+    'test-operator': {'role': 'operator', 'name': 'Мастер цеха'},
+}
+# Поля записи, которые исполнитель менять не может (как RECORD_FROZEN_FIELDS в Code.gs)
+MOCK_RECORD_FROZEN = ['id', 'createdAt', 'sectionId', 'sectionName', 'cabinetId', 'cabinetCode',
+                      'location', 'type', 'severity', 'description', 'author', 'photos']
 _mock_lock = threading.Lock()
 _mock_state = {'srv': 0, 'stores': {s: {} for s in MOCK_STORES}}
 
@@ -34,13 +43,51 @@ def _mock_reset():
         _mock_state['stores'] = {s: {} for s in MOCK_STORES}
 
 
+def _norm_val(v):
+    if v is None:
+        return ''
+    if isinstance(v, (dict, list)):
+        return json.dumps(v, sort_keys=True, ensure_ascii=False)
+    return v
+
+
+def _mock_can_apply(role, store, existing, item):
+    """Права по роли ключа (зеркало canApply() из google/Code.gs)."""
+    is_delete = bool(item.get('deleted'))
+    if role == 'admin':
+        return True
+    if store in ('sections', 'cabinets'):
+        if is_delete:
+            return False
+        return existing is None
+    if store == 'records':
+        if is_delete:
+            return False
+        if existing is None:
+            return True
+        if existing.get('deleted'):
+            return False
+        if role == 'operator':
+            return False
+        if role == 'executor':
+            for f in MOCK_RECORD_FROZEN:
+                if _norm_val(item.get(f)) != _norm_val(existing.get(f)):
+                    return False
+            return True
+        return False
+    return False
+
+
 def _mock_handle(payload):
     if not isinstance(payload, dict):
         return {'ok': False, 'error': 'bad_request'}
-    if payload.get('code') != MOCK_SYNC_CODE:
+    info = MOCK_KEYS.get(payload.get('code'))
+    if not info:
         return {'ok': False, 'error': 'bad_code'}
+    role = info['role']
     since = payload.get('since')
     changes_in = payload.get('changes') or {}
+    rejected = []
     with _mock_lock:
         st = _mock_state
         stores = st['stores']
@@ -55,6 +102,12 @@ def _mock_handle(payload):
                 iu = it.get('updatedAt') or 0
                 cu = (cur or {}).get('updatedAt') or 0
                 if not cur or iu > cu:
+                    if not _mock_can_apply(role, store, cur, it):
+                        rejected.append({
+                            'store': store, 'id': it['id'], 'reason': 'forbidden',
+                            'row': dict(cur) if cur is not None else None,
+                        })
+                        continue
                     row = dict(it)
                     row['srv'] = _mock_now()
                     stores[store][it['id']] = row
@@ -66,7 +119,8 @@ def _mock_handle(payload):
                     rows.append(dict(row))
             out[store] = rows
         server_time = max(int(time.time() * 1000), st['srv'])
-        return {'ok': True, 'serverTime': server_time, 'changes': out}
+        return {'ok': True, 'serverTime': server_time, 'changes': out,
+                'rejected': rejected, 'role': role, 'name': info['name']}
 
 
 def _mock_dump():

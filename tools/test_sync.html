@@ -283,6 +283,111 @@
         'sent=' + (res && res.sent) + ' recv=' + (res && res.recv));
       W.Sync.setConfig(SYNC_URL, CODE);
 
+      /* ---------- Ключи ролей: ключ исполнителя ---------- */
+      W.Sync.setConfig(SYNC_URL, 'test-executor');
+      res = await W.Sync.syncNow();
+      check('29. executor key accepted (role reported)', !!res && W.Sync.getStatus().phase === 'ok' && W.Sync.getStatus().role === 'executor', 'role=' + W.Sync.getStatus().role);
+
+      var nowE = Date.now();
+      var recE = {
+        id: 'rec-exec-1', createdAt: nowE, updatedAt: nowE, sectionId: sec.id, sectionName: sec.name,
+        cabinetId: cab.id, cabinetCode: cab.code, location: cab.location,
+        type: 'fault', severity: 'medium', description: 'Заявка для теста ключа исполнителя', solution: '',
+        photos: [], status: 'open', author: 'Исполнитель', fixedAt: null, comments: [], history: []
+      };
+      await W.DB.put('records', recE);
+      res = await W.Sync.syncNow();
+      dump = await dumpMock();
+      check('30. executor can create a record', res.sent === 1 && res.rejected === 0 && !!recById(mockStore(dump, 'records'), recE.id));
+
+      recE.solution = 'Заменил предохранитель';
+      recE.status = 'fixed';
+      recE.fixedAt = Date.now();
+      recE.updatedAt = Date.now() + 5;
+      await W.DB.put('records', recE);
+      res = await W.Sync.syncNow();
+      dump = await dumpMock();
+      var mE = recById(mockStore(dump, 'records'), recE.id);
+      check('31. executor can set solution/status', res.sent === 1 && res.rejected === 0 && !!mE && mE.solution === 'Заменил предохранитель' && mE.status === 'fixed');
+
+      await W.DB.del('records', recE.id);
+      res = await W.Sync.syncNow();
+      dump = await dumpMock();
+      mE = recById(mockStore(dump, 'records'), recE.id);
+      var eLocal = recById(await W.DB.getAll('records'), recE.id);
+      check('32. executor delete rejected, record restored locally', res.rejected === 1 && !!mE && !mE.deleted && !!eLocal, 'rejected=' + res.rejected);
+
+      eLocal.description = 'ПОДМЕНА ОПИСАНИЯ';
+      eLocal.updatedAt = Date.now() + 20;
+      await W.DB.put('records', eLocal);
+      res = await W.Sync.syncNow();
+      dump = await dumpMock();
+      mE = recById(mockStore(dump, 'records'), recE.id);
+      var eLocal2 = recById(await W.DB.getAll('records'), recE.id);
+      check('33. executor cannot change description (rejected & restored)',
+        res.rejected === 1 && mE.description === 'Заявка для теста ключа исполнителя'
+        && eLocal2.description === 'Заявка для теста ключа исполнителя',
+        'local=' + (eLocal2 && eLocal2.description));
+
+      var secForEdit = recById(await W.DB.getAll('sections'), sec.id);
+      var secEdited = JSON.parse(JSON.stringify(secForEdit));
+      secEdited.name = 'ВЗЛОМ УЧАСТКА';
+      secEdited.updatedAt = Date.now() + 30;
+      await W.DB.put('sections', secEdited);
+      res = await W.Sync.syncNow();
+      dump = await dumpMock();
+      var mSec2 = recById(mockStore(dump, 'sections'), sec.id);
+      var sLocal = recById(await W.DB.getAll('sections'), sec.id);
+      check('34. executor cannot edit existing section (rejected & restored)',
+        res.rejected === 1 && mSec2.name === 'Тестовый участок' && sLocal.name === 'Тестовый участок', 'local=' + sLocal.name);
+
+      var secE = { id: 'sec-exec-1', name: 'Участок от исполнителя', code: 'УИ', responsible: '', active: true };
+      await W.DB.put('sections', secE);
+      res = await W.Sync.syncNow();
+      dump = await dumpMock();
+      check('35. executor can create a new section', res.sent === 1 && res.rejected === 0 && !!recById(mockStore(dump, 'sections'), secE.id));
+
+      /* ---------- Ключ мастера цеха ---------- */
+      W.Sync.setConfig(SYNC_URL, 'test-operator');
+      res = await W.Sync.syncNow();
+      check('36. operator key accepted (role reported)', !!res && W.Sync.getStatus().phase === 'ok' && W.Sync.getStatus().role === 'operator', 'role=' + W.Sync.getStatus().role);
+
+      var nowO = Date.now();
+      var recO = {
+        id: 'rec-op-1', createdAt: nowO, updatedAt: nowO, sectionId: sec.id, sectionName: sec.name,
+        cabinetId: cab.id, cabinetCode: cab.code, location: cab.location,
+        type: 'request', severity: 'low', description: 'Заявка от мастера цеха', solution: '',
+        photos: [], status: 'open', author: 'Мастер', fixedAt: null, comments: [], history: []
+      };
+      await W.DB.put('records', recO);
+      res = await W.Sync.syncNow();
+      dump = await dumpMock();
+      check('37. operator can create a request', res.sent === 1 && res.rejected === 0 && !!recById(mockStore(dump, 'records'), recO.id));
+
+      var opLoc = recById(await W.DB.getAll('records'), recO.id);
+      opLoc.status = 'fixed';
+      opLoc.solution = 'Мастер сам закрыл';
+      opLoc.updatedAt = Date.now() + 5000;
+      await W.DB.put('records', opLoc);
+      res = await W.Sync.syncNow();
+      dump = await dumpMock();
+      var mO = recById(mockStore(dump, 'records'), recO.id);
+      var opLoc2 = recById(await W.DB.getAll('records'), recO.id);
+      check('38. operator cannot change status/solution (rejected & restored)',
+        res.rejected === 1 && mO.status === 'open' && mO.solution === '' && opLoc2.status === 'open',
+        'local=' + (opLoc2 && opLoc2.status));
+
+      await sleep(20);
+      await W.DB.del('records', recO.id);
+      res = await W.Sync.syncNow();
+      dump = await dumpMock();
+      mO = recById(mockStore(dump, 'records'), recO.id);
+      check('39. operator delete rejected', res.rejected === 1 && !!mO && !mO.deleted);
+
+      W.Sync.setConfig(SYNC_URL, CODE);
+      res = await W.Sync.syncNow();
+      check('40. back to admin key', !!res && W.Sync.getStatus().role === 'admin' && W.Sync.getStatus().phase === 'ok');
+
       /* ---------- Мастер цеха: статус видит, настроек нет ---------- */
       localStorage.setItem('fj_role', 'operator');
       W.__reloadMark = 1;
@@ -297,10 +402,25 @@
       W.location.hash = '#/summary';
       await waitFor(function () { return D.getElementById('sync-card'); }, 5000, 'summary operator');
       await sleep(150);
-      check('29. operator: sync card without admin inputs',
+      check('41. operator: sync card without admin inputs',
         !D.getElementById('sync-url') && !D.getElementById('btn-sync-save')
         && !!D.getElementById('btn-sync-now') && D.getElementById('btn-sync-now').disabled === false);
-      check('30. operator: header indicator visible', D.getElementById('sync-indicator').style.display !== 'none');
+      check('42. operator: header indicator visible', D.getElementById('sync-indicator').style.display !== 'none');
+
+      /* ---------- Ручной ввод кода наклейки (сценарий iPhone, где нет BarcodeDetector) ---------- */
+      W.location.hash = '#/cabinets';
+      await waitFor(function () { return D.getElementById('cab-scan'); }, 5000, 'cabinets for qr');
+      await sleep(150);
+      try { W.BarcodeDetector = undefined; } catch (e) { /* ignore */ }
+      D.getElementById('cab-scan').click();
+      await waitFor(function () { return D.getElementById('qrman-overlay').classList.contains('open'); }, 3000, 'qr manual sheet');
+      check('43. manual QR sheet opens without BarcodeDetector', !!D.getElementById('qrman-input') && !!D.getElementById('qrman-ok'));
+      D.getElementById('qrman-input').value = 'FJ-TEST0001';
+      D.getElementById('qrman-ok').click();
+      await waitFor(function () { return W.location.hash.indexOf('#/add?cab=') === 0 && D.getElementById('add-form'); }, 4000, 'add form via qr code');
+      await sleep(200);
+      var cabSel = D.getElementById('a-cabinet');
+      check('44. code from sticker selects the cabinet', !!cabSel && cabSel.value === cab.id, 'val=' + (cabSel && cabSel.value));
 
       log('TOTAL: ' + okCount + ' OK, ' + failCount + ' FAIL');
       log('ALL DONE');

@@ -478,6 +478,7 @@ table.sec-table { width: 100%; border-collapse: collapse; font-size: 13.5px; }
   .print-label .p-sec { font-size: 15px; margin-top: 4px; }
   .print-label .p-loc { font-size: 13px; color: #333; margin-top: 2px; }
   .print-label .p-token { font-size: 11px; color: #555; margin-top: 6px; }
+  .print-label .p-hint { font-size: 10px; color: #555; margin-top: 6px; line-height: 1.3; }
 }
 
 /* ===== Роли, PIN, «Что сделано» ===== */
@@ -491,15 +492,15 @@ table.sec-table { width: 100%; border-collapse: collapse; font-size: 13.5px; }
 @keyframes fj-spin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
 #sync-card .hint { line-height: 1.45; }
 
-#role-overlay, #pin-overlay {
+#role-overlay, #pin-overlay, #qrman-overlay {
   position: fixed; inset: 0; z-index: 270;
   background: rgba(2, 8, 23, .72);
   display: none; align-items: flex-end; justify-content: center;
   padding: 12px 12px calc(12px + env(safe-area-inset-bottom));
 }
-#role-overlay.open, #pin-overlay.open { display: flex; }
+#role-overlay.open, #pin-overlay.open, #qrman-overlay.open { display: flex; }
 @media (min-width: 520px) {
-  #role-overlay.open, #pin-overlay.open { align-items: center; }
+  #role-overlay.open, #pin-overlay.open, #qrman-overlay.open { align-items: center; }
 }
 .sheet {
   width: 100%; max-width: 420px;

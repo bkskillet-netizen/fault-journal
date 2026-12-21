@@ -5,13 +5,15 @@
  *   1. Создайте Google Таблицу (она будет общей базой журнала).
  *   2. Расширения → Apps Script → вставьте этот файл (Code.gs).
  *   3. В редакторе скрипта выберите функцию setup и нажмите «Выполнить» (один раз).
- *      Она создаст листы sections / cabinets / records / _meta и сгенерирует код
- *      синхронизации (он появится на листе _meta в ячейке B2 и в окне сообщения).
+ *      Она создаст листы sections / cabinets / records / _meta / _keys и сгенерирует
+ *      ключи по ролям — на листе _keys (колонки key | role | name | active).
+ *      Посмотреть ключи позже: функция showKeys (ключ администратора — ещё и _meta!B2).
  *   4. Развернуть → Новое развёртывание → тип «Веб-приложение»:
  *        «Запуск от имени» — я (владелец таблицы),
  *        «Доступ» — все (Anyone).
  *      Скопируйте URL вида https://script.google.com/macros/s/…/exec.
- *   5. В приложении: Сводка → «Синхронизация с Google Таблицей» → вставьте URL и код.
+ *   5. В приложении: Сводка → «Синхронизация с Google Таблицей» → вставьте URL и ключ
+ *      нужной роли с листа _keys (admin / executor / operator).
  *
  * Протокол — один JSON на запрос:
  *   запрос: { v:1, code, since, changes:{sections:[],cabinets:[],records:[]} }
@@ -35,6 +37,19 @@ var SCHEMA = {
 var JSON_FIELDS = { photos: true, comments: true, history: true };
 var BOOL_FIELDS = { active: true, deleted: true };
 var NUM_FIELDS = { createdAt: true, updatedAt: true, fixedAt: true, srv: true };
+
+/* ---------- Ключи доступа по ролям (лист _keys: key | role | name | active) ----------
+   Роль ключа определяет, что можно менять через API:
+     admin    — всё (создавать, менять, удалять);
+     executor — создавать записи; менять у существующих записей только «Что сделано»,
+                статус, fixedAt, комментарии, историю; удалять нельзя;
+     operator — только создавать заявки/записи (и новые участки/шкафы из формы);
+                менять существующие записи, участки и шкафы нельзя.
+   Ключ администратора продублирован на листе _meta (B2) — для совместимости. */
+var KEYS_SHEET = '_keys';
+var KEY_HEADER = ['key', 'role', 'name', 'active'];
+var RECORD_FROZEN_FIELDS = ['id', 'createdAt', 'sectionId', 'sectionName', 'cabinetId', 'cabinetCode',
+                            'location', 'type', 'severity', 'description', 'author', 'photos'];
 
 /* ================= HTTP ================= */
 
@@ -91,20 +106,35 @@ function setup() {
   } else {
     code = String(code);
   }
+  setupKeys(ss, code);
   SpreadsheetApp.flush();
-  Logger.log('Готово. Код синхронизации: ' + code + '  (он же на листе _meta, ячейка B2)');
+  var text = keysText(ss);
+  Logger.log('Готово. Ключи синхронизации (лист _keys):\n' + text);
   try {
     SpreadsheetApp.getUi().alert(
-      'Готово!\n\nКод синхронизации: ' + code
-      + '\n\nОн же сохранён на листе _meta (ячейка B2) и в Журнале выполнения.'
+      'Готово!\n\nКлючи синхронизации (лист _keys):\n' + text
+      + '\n\nКаждому устройству — свой ключ: администратору ключ роли admin,'
+      + ' исполнителю — executor, мастеру цеха — operator.'
+      + '\nКлюч администратора продублирован на листе _meta (ячейка B2).'
       + '\n\nТеперь: Развернуть → Новое развёртывание → Веб-приложение'
       + ' (запуск: от имени меня; доступ: все). Скопируйте URL и вставьте'
-      + ' его в приложении вместе с этим кодом.'
+      + ' его в приложении вместе с нужным ключом.'
     );
   } catch (e) {
-    Logger.log('Окно сообщения недоступно (' + e + ') — код выше, в Журнале выполнения.');
+    Logger.log('Окно сообщения недоступно (' + e + ') — ключи выше, в Журнале выполнения.');
   }
   return code;
+}
+
+/* Показать ключи синхронизации (все, с ролями) — выполнить из редактора */
+function showKeys() {
+  var ss = getBoundSpreadsheet();
+  var text = keysText(ss);
+  Logger.log('Ключи синхронизации (лист _keys):\n' + text);
+  try {
+    SpreadsheetApp.getUi().alert('Ключи синхронизации (лист _keys):\n\n' + text);
+  } catch (e) { /* окно недоступно — смотрите Журнал выполнения */ }
+  return text;
 }
 
 /* Показать код синхронизации ещё раз (если потеряли):
@@ -149,14 +179,149 @@ function getSyncCode(ss) {
   return fromProps ? String(fromProps) : '';
 }
 
+/* ================= Ключи и права ================= */
+
+function isActiveCell(v) {
+  if (v === false || v === 0) return false;
+  var s = String(v == null ? '' : v).toLowerCase();
+  return !(s === 'false' || s === '0' || s === 'нет' || s === 'no');
+}
+
+function normRole(role) {
+  var r = String(role == null ? '' : role).trim().toLowerCase();
+  if (r === 'admin' || r === 'админ' || r === 'администратор') return 'admin';
+  if (r === 'executor' || r === 'исполнитель') return 'executor';
+  if (r === 'operator' || r === 'мастер' || r === 'мастер цеха') return 'operator';
+  return '';
+}
+
+function ensureKeys(ss) {
+  var sh = ss.getSheetByName(KEYS_SHEET);
+  if (!sh) {
+    sh = ss.insertSheet(KEYS_SHEET);
+    sh.getRange(1, 1, 1, KEY_HEADER.length).setValues([KEY_HEADER]);
+    return sh;
+  }
+  var first = sh.getRange(1, 1, 1, KEY_HEADER.length).getValues()[0];
+  var same = true;
+  for (var i = 0; i < KEY_HEADER.length; i++) {
+    if (String(first[i]) !== KEY_HEADER[i]) { same = false; break; }
+  }
+  if (!same) sh.getRange(1, 1, 1, KEY_HEADER.length).setValues([KEY_HEADER]);
+  return sh;
+}
+
+function newKey() {
+  return Utilities.getUuid().replace(/-/g, '').slice(0, 16);
+}
+
+/* Создаёт (при необходимости) ключи для трёх ролей. Существующие ключи не меняет. */
+function setupKeys(ss, adminCode) {
+  var sh = ensureKeys(ss);
+  var values = sh.getDataRange().getValues();
+  var have = { admin: false, executor: false, operator: false };
+  var adminPresent = false;
+  for (var r = 1; r < values.length; r++) {
+    var k = values[r][0];
+    if (k === '' || k === null || k === undefined) continue;
+    if (!isActiveCell(values[r][3])) continue;
+    var role = normRole(values[r][1]);
+    if (role) have[role] = true;
+    if (String(k) === String(adminCode)) adminPresent = true;
+  }
+  if (!adminPresent) sh.appendRow([adminCode, 'admin', 'Администратор', true]);
+  if (!have.executor) sh.appendRow([newKey(), 'executor', 'Исполнитель', true]);
+  if (!have.operator) sh.appendRow([newKey(), 'operator', 'Мастер цеха', true]);
+  return sh;
+}
+
+/* Текстовая сводка ключей для журнала/окна */
+function keysText(ss) {
+  var sh = ss.getSheetByName(KEYS_SHEET);
+  if (!sh) return '(лист _keys не создан — выполните setup)';
+  var values = sh.getDataRange().getValues();
+  var lines = [];
+  for (var r = 1; r < values.length; r++) {
+    var k = values[r][0];
+    if (k === '' || k === null || k === undefined) continue;
+    var role = normRole(values[r][1]) || String(values[r][1] || '');
+    var nm = values[r][2] ? (' (' + values[r][2] + ')') : '';
+    var off = isActiveCell(values[r][3]) ? '' : '  [ОТКЛЮЧЁН]';
+    lines.push(String(k) + '  —  ' + role + nm + off);
+  }
+  return lines.length ? lines.join('\n') : '(ключей нет — выполните setup)';
+}
+
+/* Ищет ключ на листе _keys; для старых установок ключ из _meta!B2 = администратор */
+function getKeyInfo(ss, code) {
+  if (!code) return null;
+  var sh = ss.getSheetByName(KEYS_SHEET);
+  if (sh) {
+    var values = sh.getDataRange().getValues();
+    for (var r = 1; r < values.length; r++) {
+      var k = values[r][0];
+      if (k === '' || k === null || k === undefined) continue;
+      if (String(k) !== code) continue;
+      if (!isActiveCell(values[r][3])) return null;
+      var role = normRole(values[r][1]);
+      if (!role) return null;
+      return { role: role, name: String(values[r][2] || '') };
+    }
+  }
+  var metaCode = getSyncCode(ss);
+  if (metaCode && String(metaCode) === code) {
+    return { role: 'admin', name: 'Администратор' };
+  }
+  return null;
+}
+
+function normVal(v) {
+  if (v === undefined || v === null) return '';
+  if (typeof v === 'object') return JSON.stringify(v);
+  return v;
+}
+
+/* Что роли можно менять:
+   - admin: всё;
+   - executor: новые записи/участки/шкафы; у существующих записей — только
+     «Что сделано"/статус/комментарии/история (остальные поля менять нельзя); удалять нельзя;
+   - operator: только новое (заявки, новые участки/шкафы), существующее не менять. */
+function canApply(role, store, existing, item) {
+  var isDelete = !!item.deleted;
+  if (role === 'admin') return true;
+  if (store === 'sections' || store === 'cabinets') {
+    if (isDelete) return false;
+    return !existing;
+  }
+  if (store === 'records') {
+    if (isDelete) return false;
+    if (!existing) return true;
+    if (existing.deleted) return false;
+    if (role === 'operator') return false;
+    if (role === 'executor') {
+      for (var i = 0; i < RECORD_FROZEN_FIELDS.length; i++) {
+        var f = RECORD_FROZEN_FIELDS[i];
+        if (String(normVal(item[f])) !== String(normVal(existing[f]))) return false;
+      }
+      return true;
+    }
+    return false;
+  }
+  return false;
+}
+
 /* ================= Обработка запроса синхронизации ================= */
 
 function handle(payload) {
   if (!payload || typeof payload !== 'object') return { ok: false, error: 'bad_request' };
   var ss = SpreadsheetApp.getActiveSpreadsheet();
-  var expected = getSyncCode(ss);
-  if (!expected) return { ok: false, error: 'not_configured' };
-  if (String(payload.code || '') !== expected) return { ok: false, error: 'bad_code' };
+  var metaCode = getSyncCode(ss);
+  var keysSheet = ss.getSheetByName(KEYS_SHEET);
+  if (!metaCode && !keysSheet) return { ok: false, error: 'not_configured' };
+  var info = getKeyInfo(ss, String(payload.code || ''));
+  if (!info) return { ok: false, error: 'bad_code' };
+  var role = info.role;
+  var rejected = [];
 
   var lock = LockService.getScriptLock();
   if (!lock.tryLock(20000)) return { ok: false, error: 'busy' };
@@ -189,6 +354,11 @@ function handle(payload) {
         var curU = idx !== undefined ? (Number(values[idx][uCol]) || 0) : 0;
         var newU = Number(it.updatedAt) || 0;
         if (idx === undefined || newU > curU) {
+          var existing = idx !== undefined ? rowToObj(schema, values[idx]) : null;
+          if (!canApply(role, name, existing, it)) {
+            rejected.push({ store: name, id: id, reason: 'forbidden', row: existing });
+            continue;
+          }
           var row = schemaToRow(schema, it, nowMs);
           if (idx === undefined) {
             sheet.getRange(values.length + 1, 1, 1, schema.length).setValues([row]);
@@ -213,7 +383,7 @@ function handle(payload) {
 
     var serverTime = Date.now();
     if (serverTime < nowMs) serverTime = nowMs;
-    return { ok: true, serverTime: serverTime, changes: out };
+    return { ok: true, serverTime: serverTime, changes: out, rejected: rejected, role: role, name: info.name };
   } finally {
     lock.releaseLock();
   }

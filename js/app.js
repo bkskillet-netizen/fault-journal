@@ -1463,7 +1463,92 @@
     }
   }
 
-  function printCabinetLabel(cabinet, section, canvas) {
+  /* Рисует текст с переносами по ширине; возвращает Y после последней строки */
+  function wrapCanvasText(ctx, text, cx, y, maxWidth, lineH) {
+    const words = String(text || '').split(/\s+/).filter(Boolean);
+    if (!words.length) return y;
+    let line = '';
+    for (let i = 0; i < words.length; i++) {
+      const test = line ? line + ' ' + words[i] : words[i];
+      if (ctx.measureText(test).width > maxWidth && line) {
+        ctx.fillText(line, cx, y);
+        y += lineH;
+        line = words[i];
+      } else {
+        line = test;
+      }
+    }
+    if (line) { ctx.fillText(line, cx, y); y += lineH; }
+    return y;
+  }
+
+  /* Картинка наклейки (QR + подписи) — для печати/«Поделиться» на iPhone */
+  function buildLabelCanvas(cabinet, section, qrCanvas) {
+    const W = 640, H = 920;
+    const cv = document.createElement('canvas');
+    cv.width = W;
+    cv.height = H;
+    const ctx = cv.getContext('2d');
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, W, H);
+    try {
+      ctx.imageSmoothingEnabled = false;
+      const qrSize = 440;
+      ctx.drawImage(qrCanvas, (W - qrSize) / 2, 46, qrSize, qrSize);
+    } catch (e) { /* ignore */ }
+    ctx.textAlign = 'center';
+    ctx.fillStyle = '#000000';
+    ctx.font = '700 72px Arial, sans-serif';
+    ctx.fillText(String(cabinet.code || ''), W / 2, 570);
+    ctx.fillStyle = '#333333';
+    ctx.font = '400 30px Arial, sans-serif';
+    let y = wrapCanvasText(ctx, section ? section.name : '', W / 2, 618, W - 60, 36);
+    ctx.font = '400 26px Arial, sans-serif';
+    y = wrapCanvasText(ctx, cabinet.location || '', W / 2, y + 4, W - 60, 32);
+    y += 14;
+    ctx.fillStyle = '#555555';
+    ctx.font = '400 26px ui-monospace, Menlo, Consolas, monospace';
+    ctx.fillText(String(cabinet.qrToken || ''), W / 2, y);
+    ctx.font = '400 20px Arial, sans-serif';
+    wrapCanvasText(ctx, 'Наведите камеру телефона на QR — откроется форма записи для этого шкафа.', W / 2, y + 44, W - 80, 26);
+    return cv;
+  }
+
+  function canvasToBlob(canvas) {
+    return new Promise((resolve) => {
+      try {
+        if (canvas.toBlob) {
+          canvas.toBlob((b) => resolve(b), 'image/png');
+          return;
+        }
+      } catch (e) { /* ignore */ }
+      resolve(null);
+    });
+  }
+
+  /* Печать наклейки. На iPhone в режиме «на Домой» window.print() не работает —
+     отдаём картинку наклейки в меню «Поделиться» (там «Печать» / AirPrint),
+     а если меню недоступно — показываем картинку (долгое нажатие → «Поделиться»). */
+  async function printCabinetLabel(cabinet, section, canvas) {
+    if (isIOS()) {
+      const label = buildLabelCanvas(cabinet, section, canvas);
+      const blob = await canvasToBlob(label);
+      if (blob) {
+        try {
+          const file = new File([blob], 'qr-' + (cabinet.code || 'cabinet') + '.png', { type: 'image/png' });
+          if (navigator.canShare && navigator.canShare({ files: [file] })) {
+            await navigator.share({ files: [file], title: 'Наклейка ' + (cabinet.code || '') });
+            return;
+          }
+        } catch (err) {
+          if (err && err.name === 'AbortError') return; /* пользователь закрыл меню */
+        }
+      }
+      document.getElementById('lightbox-img').src = label.toDataURL('image/png');
+      document.getElementById('lightbox').classList.add('open');
+      toast('Нажмите и удерживайте картинку → «Поделиться» → «Печать»');
+      return;
+    }
     const area = document.getElementById('print-area');
     area.innerHTML = `
       <div class="print-label">

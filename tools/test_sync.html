@@ -1,0 +1,327 @@
+<!doctype html>
+<html lang="ru">
+<head><meta charset="utf-8"><title>Тест синхронизации с Google Таблицей (мок-сервер)</title></head>
+<body>
+<iframe id="fr" src="about:blank" style="width:390px;height:844px"></iframe>
+<pre id="log" style="font:12px monospace;white-space:pre-wrap"></pre>
+<script>
+(function () {
+  var lines = [];
+  function post(s) { try { fetch('/__result__', { method: 'POST', body: s }).catch(function () {}); } catch (e) {} }
+  function log(s) { lines.push(s); document.getElementById('log').textContent = lines.join('\n'); post(s); }
+  window.addEventListener('error', function (e) { log('PAGE ERROR: ' + e.message + ' @' + e.lineno); });
+  window.addEventListener('unhandledrejection', function (e) { log('REJECTION: ' + (e.reason && e.reason.message ? e.reason.message : e.reason)); });
+
+  var fr = document.getElementById('fr');
+  var W, D;
+  var SYNC_URL = location.origin + '/__sync__';
+  var JSONP_URL = location.origin + '/__sync_get__';
+  var BAD_URL = location.origin + '/__no_such_sync__';
+  var CODE = 'test-code';
+  var okCount = 0, failCount = 0;
+
+  function check(name, cond, extra) {
+    if (cond) okCount++; else failCount++;
+    log(name + ': ' + (cond ? 'OK' : 'FAIL') + (extra ? ' (' + extra + ')' : ''));
+  }
+  function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
+  function waitFor(fn, timeout, label) {
+    return new Promise(function (resolve, reject) {
+      var t0 = Date.now();
+      (function poll() {
+        var v = null;
+        try { v = fn(); } catch (e) { v = null; }
+        if (v) return resolve(v);
+        if (Date.now() - t0 > timeout) return reject(new Error('timeout: ' + label));
+        setTimeout(poll, 100);
+      })();
+    });
+  }
+  function fire(el, type) { el.dispatchEvent(new Event(type, { bubbles: true })); }
+  function txt() { return D.getElementById('app').textContent; }
+
+  function resetMock() {
+    return fetch('/__sync_reset__', { method: 'POST' }).then(function (r) { return r.json(); });
+  }
+  function dumpMock() {
+    // cache-busting: service worker приложения кэширует GET-запросы того же origin
+    return fetch('/__sync_dump__?r=' + Date.now() + '_' + Math.floor(Math.random() * 1e6)).then(function (r) { return r.json(); });
+  }
+  function mockPush(changes) {
+    return fetch(SYNC_URL, {
+      method: 'POST',
+      headers: { 'Content-Type': 'text/plain' },
+      body: JSON.stringify({ v: 1, code: CODE, since: null, changes: changes })
+    }).then(function (r) { return r.json(); });
+  }
+  function deleteDb() {
+    return new Promise(function (resolve) {
+      try {
+        var req = indexedDB.deleteDatabase('fault-journal');
+        req.onsuccess = function () { resolve(); };
+        req.onerror = function () { resolve(); };
+        req.onblocked = function () { resolve(); };
+      } catch (e) { resolve(); }
+    });
+  }
+  function clearLs() {
+    var keys = [];
+    for (var i = 0; i < localStorage.length; i++) {
+      var k = localStorage.key(i);
+      if (k && k.indexOf('fj_') === 0) keys.push(k);
+    }
+    for (var j = 0; j < keys.length; j++) localStorage.removeItem(keys[j]);
+  }
+  async function loadApp(role) {
+    log('LA: reset start');
+    fr.src = 'about:blank';
+    await sleep(250);
+    await deleteDb();
+    clearLs();
+    if (role) localStorage.setItem('fj_role', role);
+    log('LA: loading app');
+    fr.src = '/index.html#/journal';
+    await waitFor(function () { return fr.contentDocument && fr.contentDocument.getElementById('journal-list'); }, 20000, 'app init');
+    W = fr.contentWindow; D = fr.contentDocument;
+    W.confirm = function () { return true; };
+    await sleep(250);
+    log('LA: done');
+  }
+  function recById(list, id) { for (var i = 0; i < list.length; i++) if (list[i].id === id) return list[i]; return null; }
+  function mockStore(dump, name) { return (dump.stores && dump.stores[name]) || []; }
+
+  async function run() {
+    try {
+      log('0. run() started');
+      await resetMock();
+      await loadApp('admin');
+
+      var raw0 = await W.DB.getAllRaw('records');
+      check('1. fresh device seeded demo', raw0.length === 2 && raw0[0].demo === true, 'n=' + raw0.length);
+      check('2. sync not configured: indicator hidden', D.getElementById('sync-indicator').style.display === 'none');
+
+      W.location.hash = '#/summary';
+      await waitFor(function () { return D.getElementById('sync-card'); }, 5000, 'summary');
+      await sleep(150);
+      check('3. summary card (admin): fields present, sync button disabled',
+        !!D.getElementById('sync-url') && !!D.getElementById('sync-code') && D.getElementById('btn-sync-now').disabled === true);
+      check('3b. status line: not configured', D.getElementById('sync-status-line').textContent.indexOf('Не настроена') !== -1);
+
+      /* ---------- Устройство A: настройка и первая синхронизация с пустой таблицей ---------- */
+      W.Sync.setConfig(SYNC_URL, CODE);
+      var res = await W.Sync.syncNow();
+      var dump = await dumpMock();
+      var aRawRecs = await W.DB.getAllRaw('records');
+      var aRawSecs = await W.DB.getAllRaw('sections');
+      var aRawCabs = await W.DB.getAllRaw('cabinets');
+      check('4. first sync (empty table): demo dropped, nothing pushed',
+        res.sent === 0 && res.recv === 0 && aRawRecs.length === 0 && aRawSecs.length === 0 && aRawCabs.length === 0
+        && mockStore(dump, 'records').length === 0 && mockStore(dump, 'sections').length === 0 && mockStore(dump, 'cabinets').length === 0,
+        'sent=' + res.sent + ' recv=' + res.recv);
+      var st = W.Sync.getStatus();
+      check('5. cursor set, status ok', typeof st.cursor === 'number' && !!st.lastAt && st.phase === 'ok');
+      check('6. indicator visible after config', D.getElementById('sync-indicator').style.display !== 'none');
+      check('6b. indicator ok-state class', D.getElementById('sync-indicator').classList.contains('sync-ok'));
+
+      /* ---------- Устройство A: реальные данные ---------- */
+      var now = Date.now();
+      var sec = { id: 'sec-sync-1', name: 'Тестовый участок', code: 'ТУ', responsible: 'Тестер', active: true };
+      var cab = { id: 'cab-sync-1', code: 'ТЩ-1', sectionId: sec.id, location: 'тест, 1 этаж', note: '', qrToken: 'FJ-TEST0001' };
+      await W.DB.put('sections', sec);
+      await W.DB.put('cabinets', cab);
+      var rec = {
+        id: 'rec-sync-1', createdAt: now, updatedAt: now, sectionId: sec.id, sectionName: sec.name,
+        cabinetId: cab.id, cabinetCode: cab.code, location: cab.location,
+        type: 'fault', severity: 'medium', description: 'Тест синхронизации: не работает вентилятор',
+        solution: '', photos: ['data:image/jpeg;base64,AAAA'], status: 'open', author: 'Тестер',
+        fixedAt: null, comments: [], history: [{ at: now, text: 'Запись создана' }]
+      };
+      await W.DB.put('records', rec);
+      check('7. queued local changes', W.Sync.pendingCount() === 3, 'pending=' + W.Sync.pendingCount());
+
+      res = await W.Sync.syncNow();
+      dump = await dumpMock();
+      var mRec = recById(mockStore(dump, 'records'), rec.id);
+      var mCab = recById(mockStore(dump, 'cabinets'), cab.id);
+      var mSec = recById(mockStore(dump, 'sections'), sec.id);
+      check('8. device A pushed section+cabinet+record',
+        res.sent === 3 && !!mSec && !!mCab && !!mRec && mRec.description === rec.description && mRec.status === 'open',
+        'sent=' + res.sent + ' recv=' + res.recv);
+      check('9. photos not sent to table', !!mRec && Array.isArray(mRec.photos) && mRec.photos.length === 0);
+      check('10. pending cleared after push', W.Sync.pendingCount() === 0);
+      check('11. summary status line updated',
+        D.getElementById('sync-status-line').textContent.indexOf('Синхронизировано') !== -1,
+        D.getElementById('sync-status-line').textContent);
+
+      /* ---------- Устройство B: новое устройство, первая синхронизация с непустой таблицей ---------- */
+      await loadApp('admin');
+      var bRaw0 = await W.DB.getAllRaw('records');
+      check('12. device B seeded demo again', bRaw0.length === 2 && bRaw0[0].demo === true, 'n=' + bRaw0.length);
+      W.Sync.setConfig(SYNC_URL, CODE);
+      res = await W.Sync.syncNow();
+      var bRecs = await W.DB.getAll('records');
+      var bSecs = await W.DB.getAll('sections');
+      var bCabs = await W.DB.getAll('cabinets');
+      check('13. device B first sync: pulled table, demo removed',
+        res.sent === 0 && res.recv === 3 && bRecs.length === 1 && bSecs.length === 1 && bCabs.length === 1
+        && bRecs[0].description === rec.description,
+        'sent=' + res.sent + ' recv=' + res.recv + ' recs=' + bRecs.length);
+      var bRaw1 = await W.DB.getAllRaw('records');
+      check('14. no demo objects left on device B', bRaw1.every(function (x) { return !x.demo; }));
+      await sleep(300);
+      check('15. journal screen shows pulled record',
+        D.getElementById('journal-list').textContent.indexOf('Тест синхронизации') !== -1);
+
+      /* ---------- Устройство B: исполнитель заполнил «Что сделано» и закрыл ---------- */
+      var tEdit = Date.now() + 5;
+      var bRec = bRecs[0];
+      bRec.solution = 'Заменил контактор KM2';
+      bRec.status = 'fixed';
+      bRec.fixedAt = tEdit;
+      bRec.updatedAt = tEdit;
+      bRec.history.push({ at: tEdit, text: 'Статус: Устранена' });
+      await W.DB.put('records', bRec);
+      res = await W.Sync.syncNow();
+      dump = await dumpMock();
+      mRec = recById(mockStore(dump, 'records'), rec.id);
+      check('16. device B edit pushed to table',
+        res.sent === 1 && !!mRec && mRec.solution === 'Заменил контактор KM2' && mRec.status === 'fixed',
+        'sent=' + res.sent);
+
+      /* ---------- «Устройство C» правит запись прямо в таблице (новее) ---------- */
+      var cur = recById(mockStore(dump, 'records'), rec.id);
+      var cCopy = JSON.parse(JSON.stringify(cur));
+      delete cCopy.srv;
+      cCopy.solution = 'Приехал инженер, заменил реле';
+      cCopy.updatedAt = Date.now() + 50;
+      var pushRes = await mockPush({ records: [cCopy] });
+      check('17. simulated device C pushed newer edit', pushRes.ok === true);
+      res = await W.Sync.syncNow();
+      var bRecs2 = await W.DB.getAll('records');
+      check('18. device B delta pull applied remote change',
+        bRecs2.length === 1 && bRecs2[0].solution === 'Приехал инженер, заменил реле' && res.recv >= 1,
+        'recv=' + res.recv + ' sol=' + (bRecs2[0] && bRecs2[0].solution));
+
+      /* ---------- Конфликт: устаревшая локальная правка проигрывает ---------- */
+      var stale = JSON.parse(JSON.stringify(bRecs2[0]));
+      stale.solution = 'СТАРОЕ ЗНАЧЕНИЕ';
+      stale.updatedAt = Date.now() - 300000;
+      await W.DB.put('records', stale);
+      res = await W.Sync.syncNow();
+      dump = await dumpMock();
+      mRec = recById(mockStore(dump, 'records'), rec.id);
+      var afterConflict = (await W.DB.getAll('records'))[0];
+      check('19. stale local edit rejected, remote wins',
+        mRec.solution === 'Приехал инженер, заменил реле' && afterConflict.solution === 'Приехал инженер, заменил реле',
+        'local=' + afterConflict.solution);
+
+      /* ---------- Удаление на «устройстве C»: надгробие ---------- */
+      var tomb = { id: rec.id, deleted: true, updatedAt: Date.now() + 100 };
+      await mockPush({ records: [tomb] });
+      res = await W.Sync.syncNow();
+      var bVisible = await W.DB.getAll('records');
+      var bRawAll = await W.DB.getAllRaw('records');
+      var rawT = recById(bRawAll, rec.id);
+      check('20. remote deletion hides record locally',
+        bVisible.length === 0 && !!rawT && rawT.deleted === true);
+
+      /* ---------- Локальное удаление уходит надгробием ---------- */
+      var now2 = Date.now();
+      var rec2 = {
+        id: 'rec-sync-2', createdAt: now2, updatedAt: now2, sectionId: sec.id, sectionName: sec.name,
+        cabinetId: cab.id, cabinetCode: cab.code, location: cab.location,
+        type: 'request', severity: 'low', description: 'Временная заявка', solution: '', photos: [],
+        status: 'open', author: 'Тестер', fixedAt: null, comments: [], history: []
+      };
+      await W.DB.put('records', rec2);
+      res = await W.Sync.syncNow();
+      dump = await dumpMock();
+      check('21. new record pushed', res.sent === 1 && !!recById(mockStore(dump, 'records'), rec2.id));
+      await W.DB.del('records', rec2.id);
+      res = await W.Sync.syncNow();
+      dump = await dumpMock();
+      var m2 = recById(mockStore(dump, 'records'), rec2.id);
+      check('22. local delete sent as tombstone', res.sent === 1 && !!m2 && m2.deleted === true);
+      var rawRec2 = recById(await W.DB.getAllRaw('records'), rec2.id);
+      check('23. deleted record hidden locally',
+        recById(await W.DB.getAll('records'), rec2.id) === null && !!rawRec2 && rawRec2.deleted === true);
+
+      /* ---------- Нет связи: ошибка, очередь, потом отправка ---------- */
+      W.Sync.setConfig(BAD_URL, CODE);
+      var err1 = null;
+      try { await W.Sync.syncNow(); } catch (e) { err1 = e; }
+      var stErr = W.Sync.getStatus();
+      check('24. sync failure sets error status', !!err1 && stErr.phase === 'error' && !!stErr.lastError, err1 && err1.message);
+      var now3 = Date.now();
+      var rec3 = {
+        id: 'rec-sync-3', createdAt: now3, updatedAt: now3, sectionId: sec.id, sectionName: sec.name,
+        cabinetId: cab.id, cabinetCode: cab.code, location: cab.location,
+        type: 'fault', severity: 'high', description: 'Заявка, сделанная без связи', solution: '', photos: [],
+        status: 'open', author: 'Тестер', fixedAt: null, comments: [], history: []
+      };
+      await W.DB.put('records', rec3);
+      check('25. offline change queued', W.Sync.pendingCount() === 1, 'pending=' + W.Sync.pendingCount());
+      W.Sync.setConfig(SYNC_URL, CODE);
+      res = await W.Sync.syncNow();
+      dump = await dumpMock();
+      check('26. queued change pushed after restore',
+        res.sent === 1 && !!recById(mockStore(dump, 'records'), rec3.id) && W.Sync.pendingCount() === 0
+        && W.Sync.getStatus().phase === 'ok', 'sent=' + res.sent);
+
+      /* ---------- Неверный код синхронизации ---------- */
+      W.Sync.setConfig(SYNC_URL, 'wrong-code');
+      var err2 = null;
+      try { await W.Sync.syncNow(); } catch (e) { err2 = e; }
+      check('27. bad sync code reported', !!err2 && /Неверный код/.test(err2.message || ''), err2 && err2.message);
+      W.Sync.setConfig(SYNC_URL, CODE);
+
+      /* ---------- Запасной транспорт JSONP (POST недоступен) ---------- */
+      W.Sync.setConfig(JSONP_URL, CODE);
+      res = await W.Sync.syncNow();
+      check('28. JSONP fallback transport works',
+        !!res && W.Sync.getStatus().phase === 'ok' && typeof res.sent === 'number',
+        'sent=' + (res && res.sent) + ' recv=' + (res && res.recv));
+      W.Sync.setConfig(SYNC_URL, CODE);
+
+      /* ---------- Мастер цеха: статус видит, настроек нет ---------- */
+      localStorage.setItem('fj_role', 'operator');
+      W.__reloadMark = 1;
+      W.location.reload();
+      await sleep(300);
+      await waitFor(function () {
+        return fr.contentWindow && !fr.contentWindow.__reloadMark
+          && fr.contentDocument && fr.contentDocument.getElementById('journal-list');
+      }, 15000, 'app reload operator');
+      W = fr.contentWindow; D = fr.contentDocument;
+      await sleep(200);
+      W.location.hash = '#/summary';
+      await waitFor(function () { return D.getElementById('sync-card'); }, 5000, 'summary operator');
+      await sleep(150);
+      check('29. operator: sync card without admin inputs',
+        !D.getElementById('sync-url') && !D.getElementById('btn-sync-save')
+        && !!D.getElementById('btn-sync-now') && D.getElementById('btn-sync-now').disabled === false);
+      check('30. operator: header indicator visible', D.getElementById('sync-indicator').style.display !== 'none');
+
+      log('TOTAL: ' + okCount + ' OK, ' + failCount + ' FAIL');
+      log('ALL DONE');
+    } catch (e) {
+      log('ERROR: ' + (e && e.message ? e.message : e));
+    } finally {
+      try {
+        /* уборка: вернуть «чистое» состояние, чтобы следующие тесты получили демо-данные заново */
+        fr.src = 'about:blank';
+        await sleep(300);
+        await deleteDb();
+        clearLs();
+        await resetMock();
+      } catch (e2) { /* ignore */ }
+      post('--- END ---');
+    }
+  }
+  run();
+})();
+</script>
+<script src="/__slow__.js?ms=120000"></script>
+</body>
+</html>
+

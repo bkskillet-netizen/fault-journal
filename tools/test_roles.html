@@ -1,0 +1,189 @@
+<!doctype html>
+<html lang="ru">
+<head><meta charset="utf-8"><title>Тест ролей и поля «Что сделано»</title></head>
+<body>
+<iframe id="fr" src="/index.html#/journal" style="width:390px;height:844px"></iframe>
+<pre id="log" style="font:12px monospace;white-space:pre-wrap"></pre>
+<script>
+(function () {
+  var lines = [];
+  function post(s) { try { fetch('/__result__', { method: 'POST', body: s }).catch(function () {}); } catch (e) {} }
+  function log(s) { lines.push(s); document.getElementById('log').textContent = lines.join('\n'); post(s); }
+  window.addEventListener('error', function (e) { log('PAGE ERROR: ' + e.message + ' @' + e.lineno); });
+  var fr = document.getElementById('fr');
+  var W, D;
+  function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
+  function waitFor(fn, timeout, label) {
+    return new Promise(function (resolve, reject) {
+      var t0 = Date.now();
+      (function poll() {
+        var v = null;
+        try { v = fn(); } catch (e) { v = null; }
+        if (v) return resolve(v);
+        if (Date.now() - t0 > timeout) return reject(new Error('timeout: ' + label));
+        setTimeout(poll, 100);
+      })();
+    });
+  }
+  function fire(el, type) { el.dispatchEvent(new Event(type, { bubbles: true })); }
+  function txt() { return D.getElementById('app').textContent; }
+
+  async function run() {
+    try {
+      log('0. run() started');
+      await waitFor(function () { return fr.contentDocument && fr.contentDocument.getElementById('journal-list'); }, 15000, 'app init');
+      W = fr.contentWindow; D = fr.contentDocument;
+      W.confirm = function (m) { log('CONFIRM: ' + String(m).replace(/\n/g, ' | ')); return true; };
+      log('1. app init OK');
+
+      // 2. Первый запуск: выбор роли обязателен
+      await waitFor(function () { return D.getElementById('role-overlay').classList.contains('open'); }, 5000, 'role sheet');
+      log('2. onboarding role sheet shown: OK');
+
+      // 3. Роль «Мастер цеха»
+      D.querySelector('[data-role-opt="operator"]').click();
+      await sleep(450);
+      log('3. operator role set: ' + (!D.getElementById('role-overlay').classList.contains('open') ? 'OK' : 'FAIL'));
+
+      // 4. Поиск по «Что сделано» (слово «клеммы» есть только в решении)
+      D.querySelector('[data-jstatus="all"]').click();
+      await sleep(250);
+      var search = D.getElementById('f-search');
+      search.value = 'клеммы';
+      fire(search, 'input');
+      await sleep(400);
+      var listTxt = D.getElementById('journal-list').textContent;
+      log('4. search by solution: ' + (listTxt.indexOf('Сделано:') !== -1 && listTxt.indexOf('клеммы') !== -1 ? 'OK' : 'FAIL'));
+      search.value = '';
+      fire(search, 'input');
+      await sleep(300);
+
+      // 5. Карточка записи для оператора: только чтение
+      D.querySelector('#journal-list .record-card').click();
+      await waitFor(function () { return D.querySelector('.rec-detail-head'); }, 5000, 'record screen');
+      await sleep(200);
+      log('5. operator record read-only: ' + (!D.querySelector('[data-rec-status]') && !D.getElementById('rec-solution')
+        && !D.getElementById('comment-form') && !D.getElementById('rec-delete') ? 'OK' : 'FAIL'));
+
+      // 6. Шкафы для оператора: без управления
+      W.location.hash = '#/cabinets';
+      await waitFor(function () { return D.getElementById('cab-list'); }, 5000, 'cabinets');
+      await sleep(200);
+      log('6. operator cabinets read-only: ' + (!D.getElementById('cab-add-toggle') && !D.querySelector('a[href="#/sections"]') ? 'OK' : 'FAIL'));
+      D.querySelector('#cab-list a.card').click();
+      await waitFor(function () { return D.getElementById('qr-canvas'); }, 5000, 'cabinet page');
+      await sleep(200);
+      log('7. operator cabinet read-only: ' + (!D.getElementById('cab-edit-toggle') && !D.getElementById('cab-delete') ? 'OK' : 'FAIL'));
+
+      // 7. Сводка без экспорта, «Участки» закрыты
+      W.location.hash = '#/summary';
+      await waitFor(function () { return D.querySelector('.stats-grid'); }, 5000, 'summary');
+      await sleep(150);
+      log('8. operator summary no export: ' + (!D.getElementById('btn-csv') ? 'OK' : 'FAIL'));
+      W.location.hash = '#/sections';
+      await sleep(400);
+      log('9. operator sections denied: ' + (txt().indexOf('Только для администратора') !== -1 ? 'OK' : 'FAIL'));
+
+      // 8. Оператор создаёт заявку
+      W.location.hash = '#/add';
+      await waitFor(function () { return D.getElementById('add-form'); }, 5000, 'add form');
+      await sleep(200);
+      log('10. operator form simplified: ' + (!D.querySelector('[data-atype]') && !D.getElementById('a-solution') ? 'OK' : 'FAIL'));
+      var aSec = D.getElementById('a-section');
+      for (var i = 0; i < aSec.options.length; i++) if (aSec.options[i].textContent.indexOf('Насосная') !== -1) { aSec.value = aSec.options[i].value; break; }
+      fire(aSec, 'change');
+      await sleep(250);
+      var aCab = D.getElementById('a-cabinet');
+      for (var i = 0; i < aCab.options.length; i++) if (aCab.options[i].textContent.indexOf('ЩН-3') !== -1) { aCab.value = aCab.options[i].value; break; }
+      fire(aCab, 'change');
+      await sleep(250);
+      var desc = D.getElementById('a-desc');
+      desc.value = 'Тест: не работает вентилятор';
+      fire(desc, 'input');
+      D.getElementById('add-form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+      await waitFor(function () { return W.location.hash.indexOf('#/record/') === 0 && D.querySelector('.rec-detail-head'); }, 5000, 'record created');
+      await sleep(250);
+      log('11. operator created request (open): ' + (txt().indexOf('Тест: не работает вентилятор') !== -1 && !!D.querySelector('.badge.st-open') ? 'OK' : 'FAIL'));
+
+      // 9. Смена роли на исполнителя
+      D.getElementById('role-toggle').click();
+      await waitFor(function () { return D.getElementById('role-overlay').classList.contains('open'); }, 3000, 'role sheet reopen');
+      D.querySelector('[data-role-opt="executor"]').click();
+      await sleep(450);
+      log('12. executor role set: ' + (!!D.getElementById('rec-solution') && !!D.querySelector('[data-rec-status]') ? 'OK' : 'FAIL'));
+
+      // 10. «Устранено» без описания не срабатывает
+      D.querySelector('[data-rec-status="fixed"]').click();
+      await sleep(350);
+      log('13. fixed blocked without solution: ' + (!!D.querySelector('.badge.st-open') && !D.querySelector('.badge.st-fixed') ? 'OK' : 'FAIL'));
+
+      // 11. Заполняем «Что сделано» и закрываем
+      var sol = D.getElementById('rec-solution');
+      sol.value = 'Почистил контакты реле, вентилятор работает';
+      fire(sol, 'input');
+      await sleep(100);
+      D.querySelector('[data-rec-status="fixed"]').click();
+      await waitFor(function () { return D.querySelector('.badge.st-fixed'); }, 5000, 'fixed state');
+      await sleep(250);
+      log('14. executor fixed with solution: ' + (txt().indexOf('Устранено за') !== -1 && txt().indexOf('Почистил контакты реле') !== -1 ? 'OK' : 'FAIL'));
+
+      // 12. Журнал показывает «Сделано:»
+      W.location.hash = '#/journal';
+      await waitFor(function () { return D.getElementById('journal-list'); }, 5000, 'journal after fix');
+      await sleep(250);
+      log('15. journal shows solution line: ' + (txt().indexOf('Сделано:') !== -1 && txt().indexOf('Почистил контакты реле') !== -1 ? 'OK' : 'FAIL'));
+
+      // 13. Вход администратора: задание PIN
+      D.getElementById('role-toggle').click();
+      await waitFor(function () { return D.getElementById('role-overlay').classList.contains('open'); }, 3000, 'role sheet 3');
+      D.querySelector('[data-role-opt="admin"]').click();
+      await waitFor(function () { return D.getElementById('pin-overlay').classList.contains('open') && D.getElementById('pin-new'); }, 3000, 'pin set sheet');
+      D.getElementById('pin-new').value = '2468';
+      D.getElementById('pin-new2').value = '2468';
+      D.getElementById('pin-ok').click();
+      await sleep(600);
+      log('16. admin PIN set: ' + (!D.getElementById('pin-overlay').classList.contains('open') && D.getElementById('role-toggle').classList.contains('role-admin') ? 'OK' : 'FAIL'));
+
+      // 14. Админ видит управление
+      W.location.hash = '#/summary';
+      await waitFor(function () { return D.querySelector('.stats-grid'); }, 5000, 'summary admin');
+      await sleep(200);
+      log('17. admin sees export: ' + (!!D.getElementById('btn-csv') ? 'OK' : 'FAIL'));
+
+      // 15. Выход из админа обратно в оператора
+      D.getElementById('role-toggle').click();
+      await waitFor(function () { return D.getElementById('role-overlay').classList.contains('open'); }, 3000, 'role sheet 4');
+      D.querySelector('[data-role-opt="operator"]').click();
+      await sleep(450);
+      log('18. back to operator: ' + (!D.getElementById('btn-csv') && !D.getElementById('role-toggle').classList.contains('role-admin') ? 'OK' : 'FAIL'));
+
+      // 16. Повторный вход: неверный PIN, затем верный
+      D.getElementById('role-toggle').click();
+      await waitFor(function () { return D.getElementById('role-overlay').classList.contains('open'); }, 3000, 'role sheet 5');
+      D.querySelector('[data-role-opt="admin"]').click();
+      await waitFor(function () { return D.getElementById('pin-code'); }, 3000, 'pin enter sheet');
+      D.getElementById('pin-code').value = '0000';
+      D.getElementById('pin-ok').click();
+      await sleep(350);
+      var errText = D.getElementById('pin-error').textContent;
+      log('19. wrong PIN rejected: ' + (errText.indexOf('Неверный PIN') !== -1 && D.getElementById('pin-overlay').classList.contains('open') ? 'OK' : 'FAIL'));
+      D.getElementById('pin-code').value = '2468';
+      D.getElementById('pin-ok').click();
+      await sleep(600);
+      log('20. correct PIN accepted: ' + (!D.getElementById('pin-overlay').classList.contains('open') && D.getElementById('role-toggle').classList.contains('role-admin') ? 'OK' : 'FAIL'));
+
+      log('ALL DONE');
+
+
+    } catch (e) {
+      log('ERROR: ' + (e && e.message ? e.message : e));
+    } finally {
+      post('--- END ---');
+    }
+  }
+  run();
+})();
+</script>
+<script src="/__slow__.js?ms=120000"></script>
+</body>
+</html>

@@ -1,0 +1,437 @@
+/* sync.js — синхронизация локальной базы с Google Таблицей через Apps Script.
+ *
+ * Протокол (один запрос — один JSON):
+ *   запрос:  { v: 1, code, since, changes: { sections, cabinets, records } }
+ *   ответ:   { ok: true, serverTime, changes: { sections, cabinets, records } }
+ *            { ok: false, error: 'bad_code' | 'bad_request' | 'busy' | 'internal' }
+ *   since = null — «первая синхронизация»: сервер возвращает всё.
+ *   У каждого объекта на сервере есть служебное поле srv — серверное время записи;
+ *   клиент тянет изменения с srv > since и курсором считает serverTime (с запасом).
+ *
+ * Слияние: побеждает более поздний updatedAt; удаления — «надгробия» deleted: true.
+ * Фото (photos) в таблицу не отправляются — остаются на устройстве, где сделаны.
+ * Транспорт: POST fetch с Content-Type text/plain (без CORS-preflight), а если
+ * Google/сеть не дали ответ — запасной JSONP через <script> (GET ?cb=&p=).
+ */
+(function (global) {
+  'use strict';
+
+  const LS_URL = 'fj_sync_url';
+  const LS_CODE = 'fj_sync_code';
+  const LS_STATE = 'fj_sync_state';
+  const STORES = ['sections', 'cabinets', 'records'];
+  const OVERLAP_MS = 5000;        // перекрытие курсора: перезапрос последних 5 с (безопасно, идемпотентно)
+  const TIMEOUT_MS = 20000;
+  const AUTO_INTERVAL_MS = 60000; // фоновая синхронизация раз в минуту
+  const DEBOUNCE_MS = 2500;       // пауза после локального изменения
+  const THROTTLE_MS = 15000;      // не чаще одной авто-синхронизации в 15 с
+
+  const ERR_TEXT = {
+    bad_code: 'Неверный код синхронизации',
+    bad_request: 'Ошибка запроса',
+    busy: 'Таблица занята, повторите позже',
+    internal: 'Ошибка на стороне Google',
+    not_configured: 'Скрипт не настроен: запустите функцию setup() в Google Apps Script'
+  };
+
+  const statusListeners = [];
+  const dataListeners = [];
+  let phase = 'idle';   // idle | syncing | ok | error
+  let lastError = '';
+  let lastSent = 0;
+  let lastRecv = 0;
+  let running = null;
+  let again = false;
+  let started = false;
+  let lastAttemptAt = 0;
+  let timer = null;
+
+  /* ---------- Настройки ---------- */
+  function lsGet(k) { try { return localStorage.getItem(k) || ''; } catch (e) { return ''; } }
+  function lsSet(k, v) { try { localStorage.setItem(k, v); } catch (e) { /* ignore */ } }
+
+  function getConfig() {
+    let url = lsGet(LS_URL).trim();
+    let code = lsGet(LS_CODE).trim();
+    const def = global.FJ_SYNC_DEFAULT || null;
+    if (!url && def && def.url) url = String(def.url).trim();
+    if (!code && def && def.code) code = String(def.code).trim();
+    return { url: url, code: code };
+  }
+
+  function setConfig(url, code) {
+    lsSet(LS_URL, String(url || '').trim());
+    lsSet(LS_CODE, String(code || '').trim());
+    emitStatus();
+  }
+
+  function isConfigured() {
+    const c = getConfig();
+    return !!(c.url && c.code);
+  }
+
+  /* ---------- Состояние (курсор, время последней синхронизации) ---------- */
+  function readState() {
+    try {
+      const s = JSON.parse(lsGet(LS_STATE) || '{}');
+      return s && typeof s === 'object' ? s : {};
+    } catch (e) {
+      return {};
+    }
+  }
+  function writeState(s) { lsSet(LS_STATE, JSON.stringify(s)); }
+
+  function pendingCount() {
+    if (!global.DB || typeof DB.getDirty !== 'function') return 0;
+    let n = 0;
+    STORES.forEach((s) => { n += DB.getDirty(s).length; });
+    return n;
+  }
+
+  function getStatus() {
+    const cfg = getConfig();
+    const st = readState();
+    return {
+      configured: !!(cfg.url && cfg.code),
+      phase: phase,
+      lastAt: st.lastAt || null,
+      lastError: phase === 'error' ? lastError : (st.lastError || ''),
+      sent: lastSent,
+      recv: lastRecv,
+      pending: pendingCount(),
+      cursor: (typeof st.cursor === 'number') ? st.cursor : null
+    };
+  }
+
+  function emitStatus() {
+    const st = getStatus();
+    statusListeners.forEach((fn) => { try { fn(st); } catch (e) { /* ignore */ } });
+  }
+
+  function onStatus(fn) {
+    if (typeof fn === 'function') { statusListeners.push(fn); try { fn(getStatus()); } catch (e) { /* ignore */ } }
+  }
+
+  function onData(fn) {
+    if (typeof fn === 'function') dataListeners.push(fn);
+  }
+
+  async function fireDataChanged() {
+    for (const fn of dataListeners) {
+      try { await fn(); } catch (e) { console.warn('[Sync] data listener:', e); }
+    }
+  }
+
+  /* ---------- Транспорт ---------- */
+  function fetchPost(url, payload) {
+    return new Promise((resolve, reject) => {
+      let done = false;
+      const ctrl = (typeof AbortController !== 'undefined') ? new AbortController() : null;
+      const finish = (err, data) => {
+        if (done) return;
+        done = true;
+        clearTimeout(to);
+        if (err) reject(err); else resolve(data);
+      };
+      const to = setTimeout(() => {
+        try { if (ctrl) ctrl.abort(); } catch (e) { /* ignore */ }
+        finish(new Error('Сервер не ответил (таймаут)'));
+      }, TIMEOUT_MS);
+      fetch(url, {
+        method: 'POST',
+        redirect: 'follow',
+        cache: 'no-store',
+        headers: { 'Content-Type': 'text/plain;charset=utf-8' },
+        body: JSON.stringify(payload),
+        signal: ctrl ? ctrl.signal : undefined
+      }).then((resp) => {
+        if (!resp.ok) throw new Error('HTTP ' + resp.status);
+        return resp.text();
+      }).then((text) => {
+        let data;
+        try { data = JSON.parse(text); } catch (e) { throw new Error('Некорректный ответ сервера'); }
+        finish(null, data);
+      }).catch((err) => finish(err));
+    });
+  }
+
+  let jsonpSeq = 0;
+  function jsonpGet(url, payload) {
+    return new Promise((resolve, reject) => {
+      const cb = '__fjSyncCb' + (++jsonpSeq) + '_' + Date.now();
+      const sep = url.indexOf('?') === -1 ? '?' : '&';
+      const src = url + sep + 'cb=' + encodeURIComponent(cb) + '&p=' + encodeURIComponent(JSON.stringify(payload));
+      const script = document.createElement('script');
+      let done = false;
+      const finish = (err, data) => {
+        if (done) return;
+        done = true;
+        clearTimeout(to);
+        try { delete global[cb]; } catch (e) { global[cb] = undefined; }
+        if (script.parentNode) script.parentNode.removeChild(script);
+        if (err) reject(err); else resolve(data);
+      };
+      const to = setTimeout(() => finish(new Error('Сервер не ответил (таймаут)')), TIMEOUT_MS);
+      global[cb] = (data) => finish(null, data);
+      script.onerror = () => finish(new Error('Нет связи с сервером'));
+      script.src = src;
+      document.head.appendChild(script);
+    });
+  }
+
+  /* POST; если транспорт недоступен (сеть/CORS/HTTP-ошибка) — пробуем JSONP через GET */
+  async function requestJson(url, payload) {
+    let firstErr = null;
+    try {
+      return await fetchPost(url, payload);
+    } catch (err) {
+      firstErr = err;
+    }
+    try {
+      return await jsonpGet(url, payload);
+    } catch (err) {
+      throw firstErr || err;
+    }
+  }
+
+  function serverError(resp) {
+    const code = (resp && resp.error) || 'unknown';
+    const e = new Error(ERR_TEXT[code] || ('Ошибка синхронизации: ' + code));
+    e.code = code;
+    return e;
+  }
+
+  /* ---------- Подготовка объектов ---------- */
+  function stripForSend(store, obj) {
+    const copy = Object.assign({}, obj);
+    delete copy.srv;
+    if (store === 'records' && !copy.deleted) copy.photos = []; // фото в таблицу не тянем
+    return copy;
+  }
+
+  function stripForStore(store, remote) {
+    const copy = Object.assign({}, remote);
+    delete copy.srv;
+    return copy;
+  }
+
+  /* Слияние входящих изменений в локальную базу. Возвращает число применённых объектов. */
+  async function applyRemote(changes) {
+    let applied = 0;
+    for (const store of STORES) {
+      const list = (changes && Array.isArray(changes[store])) ? changes[store] : [];
+      if (!list.length) continue;
+      const raw = await DB.getAllRaw(store);
+      const map = new Map(raw.map((x) => [x.id, x]));
+      for (const item of list) {
+        if (!item || item.id == null) continue;
+        const local = map.get(item.id);
+        const ru = Number(item.updatedAt) || 0;
+        const lu = local ? (Number(local.updatedAt) || 0) : -1;
+        if (local && ru <= lu) continue;
+        const obj = stripForStore(store, item);
+        /* фото остаются локальными: если в записи с сервера их нет — сохраняем свои */
+        if (store === 'records' && local) {
+          if ((!obj.photos || !obj.photos.length) && local.photos && local.photos.length) {
+            obj.photos = local.photos;
+          }
+        }
+        await DB.putRaw(store, obj);
+        map.set(obj.id, obj);
+        applied++;
+      }
+    }
+    return applied;
+  }
+
+  /* Очистка «грязных» id, которые реально ушли (объект не изменился, пока шёл запрос) */
+  async function clearPushed(snapshots) {
+    for (const store of STORES) {
+      const ids = Object.keys(snapshots[store] || {});
+      if (!ids.length) continue;
+      const raw = await DB.getAllRaw(store);
+      const map = new Map(raw.map((x) => [x.id, x]));
+      const done = [];
+      for (const id of ids) {
+        const cur = map.get(id);
+        if (!cur || (Number(cur.updatedAt) || 0) === snapshots[store][id]) done.push(id);
+      }
+      DB.clearDirty(store, done);
+    }
+  }
+
+  /* ---------- Первая синхронизация ---------- */
+  async function firstSync(cfg) {
+    /* 1. Забираем всё, что есть в таблице */
+    const resp = await requestJson(cfg.url, { v: 1, code: cfg.code, since: null, changes: null });
+    if (!resp || !resp.ok) throw serverError(resp);
+    const remoteAll = resp.changes || {};
+
+    /* 2. Демо-данные в таблицу не нужны — убираем их с устройства */
+    for (const store of STORES) {
+      const raw = await DB.getAllRaw(store);
+      for (const obj of raw) {
+        if (obj && obj.demo) await DB.delRaw(store, obj.id);
+      }
+    }
+
+    /* 3. Применяем данные таблицы (побеждает более поздний updatedAt) */
+    const recv0 = await applyRemote(remoteAll);
+
+    /* 4. Собираем локальные объекты, которых нет в таблице или которые новее */
+    const remoteMap = {};
+    for (const store of STORES) {
+      remoteMap[store] = new Map();
+      const list = (remoteAll && Array.isArray(remoteAll[store])) ? remoteAll[store] : [];
+      for (const it of list) remoteMap[store].set(it.id, it);
+    }
+    const changes = { sections: [], cabinets: [], records: [] };
+    let sent = 0;
+    for (const store of STORES) {
+      const raw = await DB.getAllRaw(store);
+      for (const obj of raw) {
+        if (!obj) continue;
+        const rem = remoteMap[store].get(obj.id);
+        const lu = Number(obj.updatedAt) || 0;
+        const ru = rem ? (Number(rem.updatedAt) || 0) : -1;
+        if (!rem || lu > ru) {
+          changes[store].push(stripForSend(store, obj));
+          sent++;
+        }
+      }
+    }
+
+    const serverTime0 = Number(resp.serverTime) || Date.now();
+    let cursor = Math.max(0, serverTime0 - OVERLAP_MS);
+    let recv = recv0;
+
+    /* 5. Отправляем своё и заодно забираем изменения, появившиеся за время запроса */
+    if (sent > 0) {
+      const resp2 = await requestJson(cfg.url, { v: 1, code: cfg.code, since: cursor, changes: changes });
+      if (!resp2 || !resp2.ok) throw serverError(resp2);
+      recv += await applyRemote(resp2.changes || {});
+      cursor = Math.max(0, (Number(resp2.serverTime) || Date.now()) - OVERLAP_MS);
+    }
+
+    DB.clearDirtyAll();
+    writeState({ cursor: cursor, lastAt: Date.now(), sent: sent, recv: recv, lastError: '' });
+    return { sent: sent, recv: recv, applied: recv };
+  }
+
+  /* ---------- Обычная синхронизация (по курсору) ---------- */
+  async function deltaSync(cfg) {
+    const saved = readState();
+    const since = Number(saved.cursor) || 0;
+
+    const changes = { sections: [], cabinets: [], records: [] };
+    const snapshots = {};
+    let sent = 0;
+    for (const store of STORES) {
+      snapshots[store] = {};
+      const ids = DB.getDirty(store);
+      if (!ids.length) continue;
+      const raw = await DB.getAllRaw(store);
+      const map = new Map(raw.map((x) => [x.id, x]));
+      for (const id of ids) {
+        const obj = map.get(id);
+        if (!obj) continue;
+        snapshots[store][id] = Number(obj.updatedAt) || 0;
+        changes[store].push(stripForSend(store, obj));
+        sent++;
+      }
+    }
+
+    const resp = await requestJson(cfg.url, { v: 1, code: cfg.code, since: since, changes: changes });
+    if (!resp || !resp.ok) throw serverError(resp);
+
+    await clearPushed(snapshots);
+    const recv = await applyRemote(resp.changes || {});
+    const cursor = Math.max(0, (Number(resp.serverTime) || Date.now()) - OVERLAP_MS);
+    writeState({ cursor: cursor, lastAt: Date.now(), sent: sent, recv: recv, lastError: '' });
+    return { sent: sent, recv: recv, applied: recv };
+  }
+
+  /* ---------- Запуск синхронизации ---------- */
+  async function doSync() {
+    const cfg = getConfig();
+    if (!cfg.url || !cfg.code) throw new Error('Синхронизация не настроена');
+    if (global.navigator && global.navigator.onLine === false) {
+      throw new Error('Нет подключения к интернету');
+    }
+    const saved = readState();
+    const first = (typeof saved.cursor !== 'number');
+    return first ? await firstSync(cfg) : await deltaSync(cfg);
+  }
+
+  function syncNow() {
+    if (running) { again = true; return running; }
+    lastAttemptAt = Date.now();
+    running = (async () => {
+      phase = 'syncing';
+      emitStatus();
+      try {
+        const res = await doSync();
+        phase = 'ok';
+        lastError = '';
+        lastSent = res.sent || 0;
+        lastRecv = res.recv || 0;
+        emitStatus();
+        if (res.applied > 0) await fireDataChanged();
+        return res;
+      } catch (err) {
+        phase = 'error';
+        lastError = (err && err.message) ? err.message : String(err);
+        const st = readState();
+        st.lastError = lastError;
+        writeState(st);
+        emitStatus();
+        throw err;
+      } finally {
+        running = null;
+        if (again) {
+          again = false;
+          scheduleSoon(500);
+        }
+      }
+    })();
+    return running;
+  }
+
+  function scheduleSoon(ms) {
+    if (!isConfigured()) return;
+    clearTimeout(timer);
+    timer = setTimeout(() => {
+      if (!isConfigured()) return;
+      if (global.navigator && global.navigator.onLine === false) return;
+      syncNow().catch(() => { /* статус уже обновлён */ });
+    }, ms);
+  }
+
+  function autoSync() {
+    if (!isConfigured()) return;
+    if (!running && Date.now() - lastAttemptAt < THROTTLE_MS) return;
+    scheduleSoon(0);
+  }
+
+  function start() {
+    if (started) return;
+    started = true;
+    global.addEventListener('online', () => { if (isConfigured()) scheduleSoon(1000); });
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') autoSync();
+    });
+    global.addEventListener('fj:localchange', () => { if (isConfigured()) scheduleSoon(DEBOUNCE_MS); });
+    setInterval(() => {
+      if (document.visibilityState === 'visible') autoSync();
+    }, AUTO_INTERVAL_MS);
+    if (isConfigured()) scheduleSoon(400);
+  }
+
+  global.Sync = {
+    getConfig, setConfig, isConfigured,
+    getStatus, onStatus, onData,
+    syncNow, start, pendingCount,
+    /* для тестов */
+    _requestJson: requestJson
+  };
+})(window);

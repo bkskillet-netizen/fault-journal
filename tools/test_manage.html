@@ -1,0 +1,206 @@
+<!doctype html>
+<html lang="ru">
+<head><meta charset="utf-8"><title>Тест управления участками и шкафами</title></head>
+<body>
+<iframe id="fr" src="/index.html#/journal" style="width:390px;height:844px"></iframe>
+<pre id="log" style="font:12px monospace;white-space:pre-wrap"></pre>
+<script>
+(function () {
+  var lines = [];
+  function post(s) {
+    try { fetch('/__result__', { method: 'POST', body: s }).catch(function () {}); } catch (e) {}
+  }
+  function log(s) {
+    lines.push(s);
+    document.getElementById('log').textContent = lines.join('\n');
+    post(s);
+  }
+  window.addEventListener('error', function (e) { log('PAGE ERROR: ' + e.message + ' @' + e.lineno); });
+  var fr = document.getElementById('fr');
+  var W, D;
+  function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
+  function waitFor(fn, timeout, label) {
+    return new Promise(function (resolve, reject) {
+      var t0 = Date.now();
+      (function poll() {
+        var v = null;
+        try { v = fn(); } catch (e) { v = null; }
+        if (v) return resolve(v);
+        if (Date.now() - t0 > timeout) return reject(new Error('timeout: ' + label));
+        setTimeout(poll, 100);
+      })();
+    });
+  }
+  function fire(el, type) { el.dispatchEvent(new Event(type, { bubbles: true })); }
+  function txt() { return D.getElementById('app').textContent; }
+  function findCard(text) {
+    var cards = D.querySelectorAll('#sec-list .card');
+    for (var i = 0; i < cards.length; i++) {
+      if (cards[i].textContent.indexOf(text) !== -1) return cards[i];
+    }
+    return null;
+  }
+  function submit(form) { form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })); }
+
+  async function run() {
+    try {
+      log('0. run() started');
+      await waitFor(function () { return fr.contentDocument && fr.contentDocument.getElementById('journal-list'); }, 15000, 'app init');
+      W = fr.contentWindow; D = fr.contentDocument;
+      // сценарий требует прав администратора
+      W.localStorage.setItem('fj_role', 'admin');
+      W.location.reload();
+      await sleep(600);
+      await waitFor(function () { return fr.contentDocument && fr.contentDocument.getElementById('journal-list'); }, 15000, 'app init (admin)');
+      W = fr.contentWindow; D = fr.contentDocument;
+      W.confirm = function (m) { log('CONFIRM: ' + String(m).replace(/\n/g, ' | ')); return true; };
+      log('1. app init OK (admin)');
+
+      // 2. Экран участков
+      W.location.hash = '#/sections';
+      await waitFor(function () { return D.getElementById('sec-add-toggle'); }, 5000, 'sections');
+      await sleep(200);
+      log('2. sections screen OK, cards: ' + D.querySelectorAll('#sec-list .card').length);
+
+      // 3. Добавление участка
+      D.getElementById('sec-add-toggle').click();
+      await waitFor(function () { return D.getElementById('sec-add-form-el'); }, 3000, 'add section form');
+      D.getElementById('sn-name').value = 'Тестовый участок';
+      D.getElementById('sn-code').value = 'ТУ';
+      D.getElementById('sn-resp').value = 'Сидоров И.И.';
+      submit(D.getElementById('sec-add-form-el'));
+      await sleep(450);
+      log('3. section added: ' + (txt().indexOf('Тестовый участок') !== -1 && txt().indexOf('Сидоров И.И.') !== -1 ? 'OK' : 'FAIL'));
+
+      // 4. Шкаф в новом участке
+      W.location.hash = '#/cabinets';
+      await waitFor(function () { return D.getElementById('cab-add-toggle'); }, 5000, 'cabinets');
+      await sleep(200);
+      D.getElementById('cab-add-toggle').click();
+      await waitFor(function () { return D.getElementById('cab-add-form-el'); }, 3000, 'add cabinet form');
+      var cSec = D.getElementById('c-section');
+      for (var i = 0; i < cSec.options.length; i++) {
+        if (cSec.options[i].textContent.indexOf('Тестовый участок') !== -1) { cSec.value = cSec.options[i].value; break; }
+      }
+      D.getElementById('c-code').value = 'ТЩ-1';
+      D.getElementById('c-location').value = 'тестовое место';
+      submit(D.getElementById('cab-add-form-el'));
+      await sleep(450);
+      log('4. cabinet added: ' + (txt().indexOf('ТЩ-1') !== -1 ? 'OK' : 'FAIL'));
+
+      // 5. Запись для этого шкафа
+      W.location.hash = '#/add';
+      await waitFor(function () { return D.getElementById('add-form'); }, 5000, 'add form');
+      await sleep(200);
+      var aSec = D.getElementById('a-section');
+      for (var i = 0; i < aSec.options.length; i++) {
+        if (aSec.options[i].textContent.indexOf('Тестовый участок') !== -1) { aSec.value = aSec.options[i].value; break; }
+      }
+      fire(aSec, 'change');
+      await sleep(250);
+      var aCab = D.getElementById('a-cabinet');
+      for (var i = 0; i < aCab.options.length; i++) {
+        if (aCab.options[i].textContent.indexOf('ТЩ-1') !== -1) { aCab.value = aCab.options[i].value; break; }
+      }
+      fire(aCab, 'change');
+      await sleep(250);
+      var autoLocEl = D.getElementById('a-location-ro');
+      var autoLoc = autoLocEl ? autoLocEl.textContent.trim() : '';
+      D.getElementById('a-desc').value = 'Тест управления';
+      fire(D.getElementById('a-desc'), 'input');
+      submit(D.getElementById('add-form'));
+      await waitFor(function () { return W.location.hash.indexOf('#/record/') === 0 && D.querySelector('.rec-detail-title'); }, 5000, 'record');
+      await sleep(250);
+      log('5. record created: ' + (txt().indexOf('Тест управления') !== -1 ? 'OK' : 'FAIL') + ', autoLoc="' + autoLoc + '"');
+
+      // 6. Переименование участка
+      W.location.hash = '#/sections';
+      await waitFor(function () { return D.getElementById('sec-list'); }, 5000, 'sections again');
+      await sleep(250);
+      var card = findCard('Тестовый участок');
+      card.querySelector('[data-sec-edit]').click();
+      await waitFor(function () { return D.getElementById('se-name'); }, 3000, 'edit section form');
+      D.getElementById('se-name').value = 'Тестовый участок 2';
+      D.getElementById('se-code').value = 'ТУ2';
+      submit(D.querySelector('[data-sec-edit-form]'));
+      await sleep(450);
+      log('6. section renamed: ' + (txt().indexOf('Тестовый участок 2') !== -1 && txt().indexOf('ТУ2') !== -1 ? 'OK' : 'FAIL'));
+
+      // 7. Запись показывает новое имя участка
+      W.location.hash = '#/journal';
+      await waitFor(function () { return D.getElementById('journal-list'); }, 5000, 'journal');
+      await sleep(250);
+      var j1 = txt();
+      log('7. journal updated to new section name: ' + (j1.indexOf('Тестовый участок 2') !== -1 && j1.indexOf('Тест управления') !== -1 ? 'OK' : 'FAIL'));
+
+      // 8. Редактирование шкафа
+      W.location.hash = '#/cabinets';
+      await waitFor(function () { return D.getElementById('cab-list'); }, 5000, 'cabinets again');
+      await sleep(250);
+      var links = D.querySelectorAll('#cab-list a.card');
+      var target = null;
+      for (var i = 0; i < links.length; i++) if (links[i].textContent.indexOf('ТЩ-1') !== -1) target = links[i];
+      target.click();
+      await waitFor(function () { return D.getElementById('cab-edit-toggle'); }, 5000, 'cabinet page');
+      await sleep(250);
+      D.getElementById('cab-edit-toggle').click();
+      await waitFor(function () { return D.getElementById('cab-edit-form'); }, 3000, 'cabinet edit form');
+      D.getElementById('ce-code').value = 'ТЩ-2';
+      D.getElementById('ce-location').value = 'новое место';
+      submit(D.getElementById('cab-edit-form'));
+      await sleep(450);
+      log('8. cabinet edited: ' + (txt().indexOf('ТЩ-2') !== -1 && txt().indexOf('новое место') !== -1 ? 'OK' : 'FAIL'));
+
+      // 9. Запись обновилась по шкафу
+      W.location.hash = '#/journal';
+      await waitFor(function () { return D.getElementById('journal-list'); }, 5000, 'journal2');
+      await sleep(250);
+      var j2 = txt();
+      log('9. journal updated to new cabinet code/location: ' + (j2.indexOf('ТЩ-2') !== -1 && j2.indexOf('новое место') !== -1 ? 'OK' : 'FAIL'));
+
+      // 10. Удаление шкафа (вместе с записью)
+      W.location.hash = '#/cabinets';
+      await waitFor(function () { return D.getElementById('cab-list'); }, 5000, 'cabinets3');
+      await sleep(250);
+      var links2 = D.querySelectorAll('#cab-list a.card');
+      var target2 = null;
+      for (var i = 0; i < links2.length; i++) if (links2[i].textContent.indexOf('ТЩ-2') !== -1) target2 = links2[i];
+      target2.click();
+      await waitFor(function () { return D.getElementById('cab-delete'); }, 5000, 'cabinet page2');
+      await sleep(250);
+      D.getElementById('cab-delete').click();
+      await waitFor(function () { return W.location.hash === '#/cabinets' && D.getElementById('cab-list'); }, 5000, 'back to cabinets');
+      await sleep(300);
+      log('10. cabinet deleted: ' + (txt().indexOf('ТЩ-2') === -1 ? 'OK' : 'FAIL'));
+
+      // 11. Запись удалена вместе со шкафом
+      W.location.hash = '#/journal';
+      await waitFor(function () { return D.getElementById('journal-list'); }, 5000, 'journal3');
+      await sleep(200);
+      D.querySelector('[data-jstatus="all"]').click();
+      await sleep(300);
+      log('11. record removed with cabinet: ' + (txt().indexOf('Тест управления') === -1 ? 'OK' : 'FAIL'));
+
+      // 12. Удаление участка
+      W.location.hash = '#/sections';
+      await waitFor(function () { return D.getElementById('sec-list'); }, 5000, 'sections3');
+      await sleep(250);
+      var card2 = findCard('Тестовый участок 2');
+      card2.querySelector('[data-sec-del]').click();
+      await sleep(500);
+      log('12. section deleted: ' + (txt().indexOf('Тестовый участок 2') === -1 ? 'OK' : 'FAIL'));
+
+      log('ALL DONE');
+
+    } catch (e) {
+      log('ERROR: ' + (e && e.message ? e.message : e));
+    } finally {
+      post('--- END ---');
+    }
+  }
+  run();
+})();
+</script>
+<script src="/__slow__.js?ms=120000"></script>
+</body>
+</html>

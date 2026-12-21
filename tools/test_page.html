@@ -1,0 +1,148 @@
+<!doctype html>
+<html lang="ru">
+<head><meta charset="utf-8"><title>Функциональный тест</title></head>
+<body>
+<iframe id="fr" src="index.html#/journal" style="width:390px;height:844px"></iframe>
+<pre id="log" style="font:12px monospace;white-space:pre-wrap"></pre>
+<script>
+(function () {
+  var lines = [];
+  function post(s) {
+    try { fetch('/__result__', { method: 'POST', body: s }).catch(function () {}); } catch (e) {}
+  }
+  function log(s) {
+    lines.push(s);
+    document.getElementById('log').textContent = lines.join('\n');
+    post(s);
+  }
+  window.addEventListener('error', function (e) { log('PAGE ERROR: ' + e.message + ' @' + e.lineno); });
+  window.addEventListener('unhandledrejection', function (e) { log('REJECTION: ' + (e.reason && e.reason.message ? e.reason.message : e.reason)); });
+
+  function finish() {
+    post('--- END ---');
+  }
+  var fr = document.getElementById('fr');
+  var W, D;
+  function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
+  function waitFor(fn, timeout, label) {
+    return new Promise(function (resolve, reject) {
+      var t0 = Date.now();
+      (function poll() {
+        var v = null;
+        try { v = fn(); } catch (e) { v = null; }
+        if (v) return resolve(v);
+        if (Date.now() - t0 > timeout) return reject(new Error('timeout: ' + label));
+        setTimeout(poll, 100);
+      })();
+    });
+  }
+  function fire(el, type) { el.dispatchEvent(new Event(type, { bubbles: true })); }
+
+  async function run() {
+    try {
+      log('0. run() started');
+      fr.addEventListener('load', function () {
+        try {
+          fr.contentWindow.addEventListener('error', function (e) {
+            log('IFRAME ERROR: ' + e.message + ' @' + e.filename + ':' + e.lineno);
+          });
+        } catch (e) { log('hook error: ' + e.message); }
+      });
+      await waitFor(function () { return fr.contentDocument && fr.contentDocument.getElementById('journal-list'); }, 15000, 'app init');
+      W = fr.contentWindow; D = fr.contentDocument;
+      // сценарий требует прав администратора
+      W.localStorage.setItem('fj_role', 'admin');
+      W.location.reload();
+      await sleep(600);
+      await waitFor(function () { return fr.contentDocument && fr.contentDocument.getElementById('journal-list'); }, 15000, 'app init (admin)');
+      W = fr.contentWindow; D = fr.contentDocument;
+      log('1. app init OK (admin)');
+
+      var cards = D.querySelectorAll('#journal-list .record-card');
+      log('2. journal cards: ' + cards.length + (cards.length >= 1 ? ' OK' : ' FAIL'));
+
+      W.location.hash = '#/add';
+      await waitFor(function () { return D.getElementById('add-form'); }, 5000, 'add form');
+      log('3. add form rendered OK');
+
+      var secSel = D.getElementById('a-section');
+      secSel.value = secSel.options[1].value;
+      fire(secSel, 'change');
+      await sleep(150);
+      var cabSel = D.getElementById('a-cabinet');
+      cabSel.value = cabSel.options[1].value;
+      fire(cabSel, 'change');
+      await sleep(150);
+      var locEl = D.getElementById('a-location-ro');
+      var locTxt = locEl ? locEl.textContent.trim() : '';
+      log('4. location autofilled: "' + locTxt + '"' + (locTxt ? ' OK' : ' FAIL'));
+
+      D.querySelector('[data-atype="fault"]').click();
+      await sleep(120);
+      D.querySelector('[data-asev="high"]').click();
+      await sleep(120);
+      var desc = D.getElementById('a-desc');
+      desc.value = 'Тест: искрит контактор KM2';
+      fire(desc, 'input');
+      var author = D.getElementById('a-author');
+      author.value = 'Тестер';
+      fire(author, 'input');
+
+      D.getElementById('add-form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+      await waitFor(function () { return W.location.hash.indexOf('#/record/') === 0 && D.querySelector('.rec-detail-title'); }, 5000, 'record screen');
+      await sleep(250);
+      var title = D.querySelector('.rec-detail-title').textContent;
+      var body = D.body.textContent;
+      log('5. record created: ' + title + (body.indexOf('Тест: искрит контактор KM2') !== -1 ? ' OK' : ' FAIL'));
+
+      D.querySelector('[data-rec-status="in_progress"]').click();
+      await sleep(300);
+      var hasWork = D.body.textContent.indexOf('В работе') !== -1;
+      D.querySelector('[data-rec-status="fixed"]').click();
+      await sleep(300);
+      var fixedText = D.body.textContent.indexOf('Устранено за') !== -1;
+      log('6. status in_progress: ' + (hasWork ? 'OK' : 'FAIL') + ', fixed: ' + (fixedText ? 'OK' : 'FAIL'));
+
+      D.getElementById('comment-input').value = 'Заменил контактор';
+      D.getElementById('comment-form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+      await sleep(350);
+      log('7. comment added: ' + (D.body.textContent.indexOf('Заменил контактор') !== -1 ? 'OK' : 'FAIL'));
+
+      W.location.hash = '#/cabinets';
+      await waitFor(function () { return D.getElementById('cab-list'); }, 5000, 'cabinets');
+      await sleep(200);
+      var cabCards = D.querySelectorAll('#cab-list a.card');
+      log('8. cabinets list: ' + cabCards.length + (cabCards.length >= 1 ? ' OK' : ' FAIL'));
+      cabCards[0].click();
+      await waitFor(function () { return D.getElementById('qr-canvas'); }, 5000, 'cabinet screen');
+      await sleep(250);
+      var canvas = D.getElementById('qr-canvas');
+      log('9. QR canvas: ' + canvas.width + 'x' + canvas.height + (canvas.width > 100 ? ' OK' : ' FAIL'));
+      var hist = D.querySelectorAll('.record-card').length;
+      log('10. cabinet history cards: ' + hist + (hist >= 1 ? ' OK' : ' FAIL'));
+
+      W.location.hash = '#/summary';
+      await waitFor(function () { return D.getElementById('btn-csv'); }, 5000, 'summary');
+      await sleep(200);
+      var nums = D.querySelectorAll('.stat .num');
+      log('11. summary stats: ' + Array.prototype.map.call(nums, function (n) { return n.textContent; }).join(' | '));
+
+      D.getElementById('btn-csv').click();
+      await sleep(200);
+      D.getElementById('btn-backup').click();
+      await sleep(200);
+      log('12. export buttons clicked');
+
+      log('ALL DONE');
+    } catch (e) {
+      log('ERROR: ' + (e && e.message ? e.message : e));
+    } finally {
+      finish();
+    }
+  }
+  run();
+})();
+</script>
+<script src="/__slow__.js?ms=120000"></script>
+</body>
+</html>

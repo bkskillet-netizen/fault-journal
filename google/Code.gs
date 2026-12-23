@@ -5,15 +5,17 @@
  *   1. Создайте Google Таблицу (она будет общей базой журнала).
  *   2. Расширения → Apps Script → вставьте этот файл (Code.gs).
  *   3. В редакторе скрипта выберите функцию setup и нажмите «Выполнить» (один раз).
- *      Она создаст листы sections / cabinets / records / _meta / _keys и сгенерирует
- *      ключи по ролям — на листе _keys (колонки key | role | name | active).
- *      Посмотреть ключи позже: функция showKeys (ключ администратора — ещё и _meta!B2).
+ *      Она создаст листы sections / cabinets / records / _meta / _keys / _devices
+ *      и ключ администратора (лист _meta, B2). Сотрудники добавляются в приложении:
+ *      вкладка «Люди» → «Новый сотрудник» (роли: Начальник цеха / Мастер участка / Исполнитель).
+ *      Логин и пароль администратора задаются в приложении (карточка аккаунта) или
+ *      функцией setAdminCredentials(). Порядок в таблице наводит функция tidy().
  *   4. Развернуть → Новое развёртывание → тип «Веб-приложение»:
  *        «Запуск от имени» — я (владелец таблицы),
  *        «Доступ» — все (Anyone).
  *      Скопируйте URL вида https://script.google.com/macros/s/…/exec.
- *   5. В приложении: Сводка → «Синхронизация с Google Таблицей» → вставьте URL и ключ
- *      нужной роли с листа _keys (admin / executor / operator).
+ *   5. В приложении: экран «Подключение к журналу» → «Администратор» → логин и пароль
+ *      (или админ-ключ из _meta!B2, пока логин/пароль не заданы).
  *
  * Протокол — один JSON на запрос:
  *   запрос: { v:1, code, since, changes:{sections:[],cabinets:[],records:[]} }
@@ -127,25 +129,46 @@ function setup() {
   } else {
     code = String(code);
   }
-  setupKeys(ss, code);
+  ensureKeys(ss);
   ensureDevices(ss);
   SpreadsheetApp.flush();
-  var text = keysText(ss);
-  Logger.log('Готово. Ключи синхронизации (лист _keys):\n' + text);
+  Logger.log('Готово. Ключ администратора — лист _meta, B2. Сотрудники добавляются в приложении.');
   try {
     SpreadsheetApp.getUi().alert(
-      'Готово!\n\nКлючи синхронизации (лист _keys):\n' + text
-      + '\n\nКаждому устройству — свой ключ: администратору ключ роли admin,'
-      + ' исполнителю — executor, мастеру цеха — operator.'
-      + '\nКлюч администратора продублирован на листе _meta (ячейка B2).'
-      + '\n\nТеперь: Развернуть → Новое развёртывание → Веб-приложение'
-      + ' (запуск: от имени меня; доступ: все). Скопируйте URL и вставьте'
-      + ' его в приложении вместе с нужным ключом.'
+      'Готово!\n\nЛисты созданы. Ключ администратора — на листе _meta (ячейка B2) и в Журнале выполнения.'
+      + '\n\nДальше:'
+      + '\n1) Развернуть → Новое развёртывание → Веб-приложение (запуск: от имени меня; доступ: все).'
+      + '\n2) В приложении: «Подключение к журналу» → вкладка «Администратор» → логин и пароль'
+      + ' (задаются в приложении или функцией setAdminCredentials). Пока логин/пароль не заданы —'
+      + ' вкладка «Сотрудник» и админ-ключ из _meta!B2.'
+      + '\n3) Сотрудники: вкладка «Люди» → «Новый сотрудник» → выбор роли → QR.'
+      + '\n4) Если в таблице накопились лишние ключи/устройства — выполните функцию tidy().'
     );
   } catch (e) {
-    Logger.log('Окно сообщения недоступно (' + e + ') — ключи выше, в Журнале выполнения.');
+    Logger.log('Окно сообщения недоступно (' + e + ') — смотрите Журнал выполнения.');
   }
   return code;
+}
+
+/* Логин и пароль администратора (вход с любого устройства). Запуск из редактора Apps Script. */
+function setAdminCredentials() {
+  var ss = getBoundSpreadsheet();
+  var ui = SpreadsheetApp.getUi();
+  var r1 = ui.prompt('Логин администратора', 'Введите логин (латиница/цифры/._-, 2–32 символа):', ui.ButtonSet.OK_CANCEL);
+  if (r1.getSelectedButton() !== ui.Button.OK) return null;
+  var login = String(r1.getResponseText() || '').trim();
+  var r2 = ui.prompt('Пароль администратора', 'Введите пароль (не короче 6 символов):', ui.ButtonSet.OK_CANCEL);
+  if (r2.getSelectedButton() !== ui.Button.OK) return null;
+  var password = String(r2.getResponseText() || '');
+  if (!/^[A-Za-z0-9_.-]{2,32}$/.test(login)) { ui.alert('Логин: латиница/цифры/._-, 2–32 символа'); return null; }
+  if (password.length < 6) { ui.alert('Пароль — не короче 6 символов'); return null; }
+  var salt = newKey();
+  metaSet(ss, META_ADMIN_LOGIN, login);
+  metaSet(ss, META_ADMIN_SALT, salt);
+  metaSet(ss, META_ADMIN_HASH, adminPassHash(salt, password));
+  Logger.log('Логин администратора сохранён: ' + login);
+  ui.alert('Готово: логин администратора «' + login + '» сохранён.\nВ приложении: «Подключение к журналу» → «Администратор» → логин и пароль.');
+  return login;
 }
 
 /* Показать ключи синхронизации (все, с ролями) — выполнить из редактора */
@@ -209,13 +232,19 @@ function isActiveCell(v) {
   return !(s === 'false' || s === '0' || s === 'нет' || s === 'no');
 }
 
+/* Роли сотрудников: chief (Начальник цеха) > master (Мастер участка) > executor (Исполнитель).
+   admin — только владелец (вход по логину и паролю, в _keys не хранится).
+   Старый код operator считается master. */
 function normRole(role) {
   var r = String(role == null ? '' : role).trim().toLowerCase();
   if (r === 'admin' || r === 'админ' || r === 'администратор') return 'admin';
+  if (r === 'chief' || r === 'начальник цеха' || r === 'начальник') return 'chief';
+  if (r === 'master' || r === 'мастер участка' || r === 'мастер' || r === 'operator' || r === 'мастер цеха') return 'master';
   if (r === 'executor' || r === 'исполнитель') return 'executor';
-  if (r === 'operator' || r === 'мастер' || r === 'мастер цеха') return 'operator';
   return '';
 }
+
+function isStaffRole(role) { return role === 'chief' || role === 'master' || role === 'executor'; }
 
 function ensureKeys(ss) {
   var sh = ss.getSheetByName(KEYS_SHEET);
@@ -237,26 +266,6 @@ function newKey() {
   return Utilities.getUuid().replace(/-/g, '').slice(0, 16);
 }
 
-/* Создаёт (при необходимости) ключи для трёх ролей. Существующие ключи не меняет. */
-function setupKeys(ss, adminCode) {
-  var sh = ensureKeys(ss);
-  var values = sh.getDataRange().getValues();
-  var have = { admin: false, executor: false, operator: false };
-  var adminPresent = false;
-  for (var r = 1; r < values.length; r++) {
-    var k = values[r][0];
-    if (k === '' || k === null || k === undefined) continue;
-    if (!isActiveCell(values[r][3])) continue;
-    var role = normRole(values[r][1]);
-    if (role) have[role] = true;
-    if (String(k) === String(adminCode)) adminPresent = true;
-  }
-  if (!adminPresent) sh.appendRow([adminCode, 'admin', 'Администратор', true, '']);
-  if (!have.executor) sh.appendRow([newKey(), 'executor', 'Исполнитель', true, '']);
-  if (!have.operator) sh.appendRow([newKey(), 'operator', 'Мастер цеха', true, '']);
-  return sh;
-}
-
 /* Текстовая сводка ключей для журнала/окна */
 function keysText(ss) {
   var sh = ss.getSheetByName(KEYS_SHEET);
@@ -275,7 +284,7 @@ function keysText(ss) {
     var off = isActiveCell(values[r][3]) ? '' : '  [ОТКЛЮЧЁН]';
     lines.push(String(k) + '  —  ' + role + nm + off);
   }
-  return lines.length ? lines.join('\n') : '(ключей нет — выполните setup)';
+  return lines.length ? lines.join('\n') : '(ключей нет — добавьте сотрудников в приложении: «Люди → Новый сотрудник»)';
 }
 
 /* Ищет ключ на листе _keys; для старых установок ключ из _meta!B2 = администратор */
@@ -307,23 +316,21 @@ function normVal(v) {
   return v;
 }
 
-/* Что роли можно менять:
-   - admin: всё;
-   - executor: новые записи/участки/шкафы; у существующих записей — только
-     «Что сделано"/статус/комментарии/история (остальные поля менять нельзя); удалять нельзя;
-   - operator: только новое (заявки, новые участки/шкафы), существующее не менять. */
+/* Что роли можно менять (проверка на сервере):
+   - admin: всё (в т.ч. удаление записей, шкафов, участков);
+   - chief (Начальник цеха): новые заявки; правка любых полей и статусов существующих
+     записей; создание и правка участков/шкафов; удалять ничего нельзя;
+   - master (Мастер участка): только новое (заявки, новые участки/шкафы из формы);
+   - executor (Исполнитель): новые записи; у существующих записей — только «Что сделано»,
+     статус, fixedAt, комментарии, история; удалять нельзя. */
 function canApply(role, store, existing, item) {
   var isDelete = !!item.deleted;
   if (role === 'admin') return true;
-  if (store === 'sections' || store === 'cabinets') {
-    if (isDelete) return false;
-    return !existing;
-  }
   if (store === 'records') {
     if (isDelete) return false;
     if (!existing) return true;
     if (existing.deleted) return false;
-    if (role === 'operator') return false;
+    if (role === 'chief') return true;
     if (role === 'executor') {
       for (var i = 0; i < RECORD_FROZEN_FIELDS.length; i++) {
         var f = RECORD_FROZEN_FIELDS[i];
@@ -332,6 +339,11 @@ function canApply(role, store, existing, item) {
       return true;
     }
     return false;
+  }
+  if (store === 'sections' || store === 'cabinets') {
+    if (isDelete) return false;
+    if (!existing) return true;
+    return role === 'chief';
   }
   return false;
 }
@@ -361,9 +373,11 @@ function ensureDevices(ss) {
   return sh;
 }
 
-/* Обновляет строку устройства по данным синхронизации; возвращает {index, row} */
+/* Обновляет строку устройства по данным синхронизации; возвращает {index, row}.
+   Администратор в _devices не ведётся: он один, входит с любого устройства по логину/паролю. */
 function trackDevice(ss, code, info, client) {
   if (!client || !client.id) return null;
+  if (info && info.role === 'admin') return null;
   var sh = ensureDevices(ss);
   var values = sh.getDataRange().getValues();
   var id = String(client.id);
@@ -399,6 +413,7 @@ function trackDevice(ss, code, info, client) {
    Ключ становится «аккаунтом»: после переустановки приложение восстановит имя и участок. */
 function trackAccount(ss, code, client) {
   if (!code || !client) return;
+  if (String(getSyncCode(ss)) === String(code)) return; /* ключ администратора — не аккаунт в _keys */
   var name = String(client.name || '').trim();
   var section = String(client.section || '').trim();
   if (!name && !section) return;
@@ -449,6 +464,79 @@ function appendAudit(ss, rows) {
   sh.getRange(sh.getLastRow() + 1, 1, rows.length, AUDIT_HEADER.length).setValues(rows);
 }
 
+/* ================= Учётные данные администратора (лист _meta) =================
+   admin_login / admin_pass_salt / admin_pass_hash. Пароль хранится только как SHA-256(соль:пароль).
+   Задать/сменить: в приложении (карточка аккаунта → «Логин и пароль администратора»)
+   или функцией setAdminCredentials() из редактора Apps Script. */
+
+var META_ADMIN_LOGIN = 'admin_login';
+var META_ADMIN_SALT = 'admin_pass_salt';
+var META_ADMIN_HASH = 'admin_pass_hash';
+
+function metaGet(ss, key) {
+  var sh = ss.getSheetByName('_meta');
+  if (!sh) return '';
+  var values = sh.getDataRange().getValues();
+  for (var r = 0; r < values.length; r++) {
+    if (String(values[r][0]) === key) return String(values[r][1] == null ? '' : values[r][1]);
+  }
+  return '';
+}
+
+function metaSet(ss, key, value) {
+  var sh = ensureMeta(ss);
+  var values = sh.getDataRange().getValues();
+  for (var r = 0; r < values.length; r++) {
+    if (String(values[r][0]) === key) {
+      sh.getRange(r + 1, 2).setValue(value);
+      return;
+    }
+  }
+  sh.appendRow([key, value]);
+}
+
+function sha256Hex(text) {
+  var bytes = Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, String(text), Utilities.Charset.UTF_8);
+  var out = '';
+  for (var i = 0; i < bytes.length; i++) {
+    var b = bytes[i];
+    if (b < 0) b += 256;
+    var h = b.toString(16);
+    out += (h.length < 2 ? '0' : '') + h;
+  }
+  return out;
+}
+
+function adminPassHash(salt, password) { return sha256Hex(String(salt) + ':' + String(password)); }
+
+/* Вход администратора: логин + пароль → админ-ключ (из _meta!B2). Ключ в ответе не светится
+   в списках; знает его только приложение администратора. */
+function actionAdminLogin(ss, payload) {
+  var login = String(payload.login || '').trim().toLowerCase();
+  var password = String(payload.password || '');
+  var metaLogin = metaGet(ss, META_ADMIN_LOGIN).trim().toLowerCase();
+  var salt = metaGet(ss, META_ADMIN_SALT);
+  var hash = metaGet(ss, META_ADMIN_HASH);
+  if (!metaLogin || !hash) return { ok: false, error: 'no_admin_login' };
+  if (login !== metaLogin || adminPassHash(salt, password) !== hash) return { ok: false, error: 'bad_login' };
+  var code = getSyncCode(ss);
+  if (!code) return { ok: false, error: 'not_configured' };
+  return { ok: true, key: String(code), role: 'admin', name: 'Администратор' };
+}
+
+function actionAdminSetCredentials(ss, info, payload) {
+  var login = String(payload.login || '').trim();
+  var password = String(payload.password || '');
+  if (!/^[A-Za-z0-9_.-]{2,32}$/.test(login)) return { ok: false, error: 'bad_login_format' };
+  if (password.length < 6) return { ok: false, error: 'weak_password' };
+  var salt = newKey();
+  metaSet(ss, META_ADMIN_LOGIN, login);
+  metaSet(ss, META_ADMIN_SALT, salt);
+  metaSet(ss, META_ADMIN_HASH, adminPassHash(salt, password));
+  appendAudit(ss, [auditRow(Date.now(), info, 'admin', null, '_meta', login, 'set_admin_credentials')]);
+  return { ok: true, login: login };
+}
+
 /* ================= Действия администратора (payload.action) ================= */
 
 function handleAction(ss, info, role, payload) {
@@ -461,24 +549,35 @@ function handleAction(ss, info, role, payload) {
     if (action === 'user_create') return actionUserCreate(ss, info, payload);
     if (action === 'user_set_role') return actionUserSetRole(ss, info, payload);
     if (action === 'user_set_blocked') return actionUserSetBlocked(ss, info, payload);
+    if (action === 'user_delete') return actionUserDelete(ss, info, payload);
+    if (action === 'key_delete') return actionKeyDelete(ss, info, payload);
+    if (action === 'admin_set_credentials') return actionAdminSetCredentials(ss, info, payload);
     return { ok: false, error: 'bad_request' };
   } finally {
     lock.releaseLock();
   }
 }
 
+/* Список для вкладки «Люди»: только сотрудники (администратор не показывается и не ведётся).
+   У ключей есть inUse — используется ли ключ каким-либо устройством. */
 function actionUsersList(ss) {
+  var adminCode = String(getSyncCode(ss));
   var users = [];
+  var usedKeys = {};
   var dsh = ss.getSheetByName(DEVICES_SHEET);
   if (dsh) {
     var dv = dsh.getDataRange().getValues();
     for (var i = 1; i < dv.length; i++) {
       if (!dv[i][0]) continue;
+      var dRole = normRole(dv[i][4]) || String(dv[i][4] || '');
+      if (dRole === 'admin') continue;
+      var dKey = String(dv[i][3] || '');
+      if (dKey) usedKeys[dKey] = true;
       users.push({
         deviceId: String(dv[i][0]),
         name: String(dv[i][1] || ''),
         section: String(dv[i][2] || ''),
-        role: String(dv[i][4] || ''),
+        role: dRole,
         keyName: String(dv[i][5] || ''),
         platform: String(dv[i][6] || ''),
         appVersion: String(dv[i][7] || ''),
@@ -495,24 +594,30 @@ function actionUsersList(ss) {
     var kv = ksh.getDataRange().getValues();
     for (var r = 1; r < kv.length; r++) {
       if (!kv[r][0]) continue;
+      var kKey = String(kv[r][0]);
+      var kRole = normRole(kv[r][1]) || String(kv[r][1] || '');
+      if (kRole === 'admin' || kKey === adminCode) continue;
       keys.push({
-        key: String(kv[r][0]),
-        role: normRole(kv[r][1]) || String(kv[r][1] || ''),
+        key: kKey,
+        role: kRole,
         name: String(kv[r][2] || ''),
         active: isActiveCell(kv[r][3]),
-        section: String(kv[r][4] || '')
+        section: String(kv[r][4] || ''),
+        inUse: !!usedKeys[kKey]
       });
     }
   }
   return { ok: true, users: users, keys: keys, serverTime: Date.now() };
 }
 
-/* Новый сотрудник (аккаунт): личный ключ с именем и участком; возвращает ключ */
+/* Новый сотрудник (аккаунт): личный ключ с именем и участком.
+   Роли — только сотрудники: chief (Начальник цеха), master (Мастер участка), executor (Исполнитель). */
 function actionUserCreate(ss, info, payload) {
   var name = String(payload.name || '').trim();
   var section = String(payload.section || '').trim();
   var role = normRole(payload.role);
-  if (!name || !role) return { ok: false, error: 'bad_request' };
+  /* имя и участок можно не указывать — сотрудник заполнит их сам при первом входе */
+  if (!isStaffRole(role)) return { ok: false, error: 'bad_request' };
   var ksh = ensureKeys(ss);
   var k = newKey();
   ksh.appendRow([k, role, name, true, section]);
@@ -520,25 +625,14 @@ function actionUserCreate(ss, info, payload) {
   return { ok: true, key: k, role: role, name: name, section: section };
 }
 
-/* Последнее ли это активное устройство с ролью admin (кроме указанного)? */
-function isLastAdminDevice(ss, exceptId) {
-  var dsh = ss.getSheetByName(DEVICES_SHEET);
-  if (!dsh) return false;
-  var dv = dsh.getDataRange().getValues();
-  for (var i = 1; i < dv.length; i++) {
-    if (!dv[i][0]) continue;
-    if (String(dv[i][0]) === String(exceptId)) continue;
-    if (String(dv[i][4] || '') === 'admin' && !isTrueCell(dv[i][10])) return false;
-  }
-  return true;
-}
-
-/* Смена роли устройства: создаём персональный ключ с нужной ролью и отдаём его устройству */
+/* Смена роли сотрудника. Если ключ устройства личный (одно устройство) — роль меняется
+   в его строке _keys (новый ключ не создаётся; устройство получит новую роль при следующей
+   синхронизации). Если ключ общий (несколько устройств) — выдаётся новый персональный
+   ключ (newKey), как раньше. Роль admin назначить нельзя — администратор один. */
 function actionUserSetRole(ss, info, payload) {
   var deviceId = String(payload.deviceId || '');
   var target = normRole(payload.role);
-  if (!deviceId || !target) return { ok: false, error: 'bad_request' };
-  if (payload.clientId && String(payload.clientId) === deviceId) return { ok: false, error: 'self_action' };
+  if (!deviceId || !isStaffRole(target)) return { ok: false, error: 'bad_request' };
   var dsh = ensureDevices(ss);
   var dv = dsh.getDataRange().getValues();
   var idx = -1;
@@ -548,26 +642,44 @@ function actionUserSetRole(ss, info, payload) {
   if (idx === -1) return { ok: false, error: 'device_not_found' };
   var row = dv[idx].slice(0);
   while (row.length < DEVICE_HEADER.length) row.push('');
-  if (String(row[4] || '') === 'admin' && target !== 'admin' && isLastAdminDevice(ss, deviceId)) {
-    return { ok: false, error: 'last_admin' };
+  var oldKey = String(row[3] || '');
+  var usedBy = 0;
+  for (var j = 1; j < dv.length; j++) {
+    if (oldKey && String(dv[j][3] || '') === oldKey) usedBy++;
   }
-  var ksh = ensureKeys(ss);
-  var k = newKey();
-  var oldInfo = getKeyInfo(ss, String(row[3] || ''));
-  var sec = oldInfo ? (oldInfo.section || '') : '';
-  var who = String(row[1] || '').trim() || 'Пользователь';
-  ksh.appendRow([k, target, who, true, sec]);
+  row[11] = '';
+  var mode = 'inplace';
+  if (usedBy > 1 || !oldKey) {
+    /* общий ключ — выдаём устройству новый персональный */
+    var ksh = ensureKeys(ss);
+    var k = newKey();
+    var oldInfo = getKeyInfo(ss, oldKey);
+    var sec = oldInfo ? (oldInfo.section || '') : '';
+    var who = String(row[1] || '').trim() || 'Пользователь';
+    ksh.appendRow([k, target, who, true, sec]);
+    row[11] = k;
+    mode = 'newKey';
+  } else {
+    /* личный ключ — меняем роль в его строке */
+    var ksh2 = ss.getSheetByName(KEYS_SHEET);
+    if (ksh2) {
+      var kv = ksh2.getDataRange().getValues();
+      for (var r = 1; r < kv.length; r++) {
+        if (String(kv[r][0]) !== oldKey) continue;
+        ksh2.getRange(r + 1, 2).setValue(target);
+        break;
+      }
+    }
+  }
   row[4] = target;
-  row[11] = k;
   dsh.getRange(idx + 1, 1, 1, DEVICE_HEADER.length).setValues([row]);
   appendAudit(ss, [auditRow(Date.now(), info, 'admin', null, '_devices', deviceId, 'set_role:' + target)]);
-  return { ok: true, role: target };
+  return { ok: true, role: target, mode: mode };
 }
 
 function actionUserSetBlocked(ss, info, payload) {
   var deviceId = String(payload.deviceId || '');
   if (!deviceId) return { ok: false, error: 'bad_request' };
-  if (payload.clientId && String(payload.clientId) === deviceId) return { ok: false, error: 'self_action' };
   var dsh = ensureDevices(ss);
   var dv = dsh.getDataRange().getValues();
   var idx = -1;
@@ -575,12 +687,65 @@ function actionUserSetBlocked(ss, info, payload) {
     if (String(dv[i][0]) === deviceId) { idx = i; break; }
   }
   if (idx === -1) return { ok: false, error: 'device_not_found' };
-  if (payload.blocked && String(dv[idx][4] || '') === 'admin' && isLastAdminDevice(ss, deviceId)) {
-    return { ok: false, error: 'last_admin' };
-  }
   dsh.getRange(idx + 1, 11).setValue(!!payload.blocked);
   appendAudit(ss, [auditRow(Date.now(), info, 'admin', null, '_devices', deviceId, payload.blocked ? 'block' : 'unblock')]);
   return { ok: true, blocked: !!payload.blocked };
+}
+
+/* Удалить строку ключа из _keys (кроме ключа администратора); true — если удалил */
+function deleteKeyRow(ss, key) {
+  if (!key) return false;
+  if (String(getSyncCode(ss)) === String(key)) return false;
+  var sh = ss.getSheetByName(KEYS_SHEET);
+  if (!sh) return false;
+  var values = sh.getDataRange().getValues();
+  for (var r = 1; r < values.length; r++) {
+    if (String(values[r][0]) !== String(key)) continue;
+    sh.deleteRow(r + 1);
+    return true;
+  }
+  return false;
+}
+
+/* Удалить устройство из _devices; если его ключ больше нигде не используется — и из _keys */
+function actionUserDelete(ss, info, payload) {
+  var deviceId = String(payload.deviceId || '');
+  if (!deviceId) return { ok: false, error: 'bad_request' };
+  var dsh = ensureDevices(ss);
+  var dv = dsh.getDataRange().getValues();
+  var idx = -1;
+  for (var i = 1; i < dv.length; i++) {
+    if (String(dv[i][0]) === deviceId) { idx = i; break; }
+  }
+  if (idx === -1) return { ok: false, error: 'device_not_found' };
+  var key = String(dv[idx][3] || '');
+  dsh.deleteRow(idx + 1);
+  var dv2 = dsh.getDataRange().getValues();
+  var stillUsed = false;
+  for (var j = 1; j < dv2.length; j++) {
+    if (key && String(dv2[j][3] || '') === key) { stillUsed = true; break; }
+  }
+  var removedKey = false;
+  if (key && !stillUsed) removedKey = deleteKeyRow(ss, key);
+  appendAudit(ss, [auditRow(Date.now(), info, 'admin', null, '_devices', deviceId, 'delete_device')]);
+  return { ok: true, removedKey: removedKey };
+}
+
+/* Удалить ключ сотрудника (только если им не пользуется ни одно устройство) */
+function actionKeyDelete(ss, info, payload) {
+  var key = String(payload.key || '');
+  if (!key) return { ok: false, error: 'bad_request' };
+  if (String(getSyncCode(ss)) === key) return { ok: false, error: 'bad_request' };
+  var dsh = ss.getSheetByName(DEVICES_SHEET);
+  if (dsh) {
+    var dv = dsh.getDataRange().getValues();
+    for (var i = 1; i < dv.length; i++) {
+      if (String(dv[i][3] || '') === key) return { ok: false, error: 'key_in_use' };
+    }
+  }
+  if (!deleteKeyRow(ss, key)) return { ok: false, error: 'key_not_found' };
+  appendAudit(ss, [auditRow(Date.now(), info, 'admin', null, '_keys', key, 'delete_key')]);
+  return { ok: true };
 }
 
 /* ================= Обработка запроса синхронизации ================= */
@@ -588,6 +753,12 @@ function actionUserSetBlocked(ss, info, payload) {
 function handle(payload) {
   if (!payload || typeof payload !== 'object') return { ok: false, error: 'bad_request' };
   var ss = SpreadsheetApp.getActiveSpreadsheet();
+  /* вход администратора по логину и паролю — до проверки ключа (ключ выдаёт сам сервер) */
+  if (String(payload.action || '') === 'admin_login') {
+    var loginLock = LockService.getScriptLock();
+    if (!loginLock.tryLock(20000)) return { ok: false, error: 'busy' };
+    try { return actionAdminLogin(ss, payload); } finally { loginLock.releaseLock(); }
+  }
   var metaCode = getSyncCode(ss);
   var keysSheet = ss.getSheetByName(KEYS_SHEET);
   if (!metaCode && !keysSheet) return { ok: false, error: 'not_configured' };
@@ -783,5 +954,113 @@ function rowToObj(schema, row) {
     obj[f] = v;
   }
   return obj;
+}
+
+/* ================= Навести порядок в таблице (запуск из редактора: tidy) =================
+   - _keys: убрать строку администратора, неактивные ключи без устройств, пустые строки;
+     перевести старые роли (operator → master); отсортировать по роли и имени;
+   - _devices: убрать устройства администратора, устройства с недействительным/отключённым
+     ключом, отключённые устройства без активности более 30 дней; перевести роли; отсортировать.
+   Возвращает текстовый отчёт (он же в Журнале выполнения). */
+function tidy() {
+  var ss = getBoundSpreadsheet();
+  var adminCode = String(getSyncCode(ss));
+  var now = Date.now();
+  var OLD_MS = 30 * 24 * 3600 * 1000;
+  var ROLE_ORDER = { chief: 0, master: 1, executor: 2 };
+  var report = [];
+
+  /* --- ключи --- */
+  var ksh = ensureKeys(ss);
+  var kv = ksh.getDataRange().getValues();
+  var keys = [], removedAdminKeys = 0, removedEmpty = 0, convertedRoles = 0;
+  for (var r = 1; r < kv.length; r++) {
+    var k = kv[r][0];
+    if (k === '' || k === null || k === undefined) { removedEmpty++; continue; }
+    var role = normRole(kv[r][1]);
+    var rawRole = String(kv[r][1] || '').trim();
+    if (role === 'admin' || String(k) === adminCode) { removedAdminKeys++; continue; }
+    if (!role) { report.push('Ключ ' + k + ': неизвестная роль "' + rawRole + '" — не тронут'); continue; }
+    if (rawRole && rawRole.toLowerCase() !== role) convertedRoles++;
+    keys.push({
+      key: String(k),
+      role: role,
+      name: String(kv[r][2] || '').trim(),
+      active: isActiveCell(kv[r][3]),
+      section: String(kv[r][4] || '').trim()
+    });
+  }
+
+  /* --- устройства --- */
+  var dsh = ensureDevices(ss);
+  var dv = dsh.getDataRange().getValues();
+  var activeKeys = {};
+  for (var a = 0; a < keys.length; a++) if (keys[a].active) activeKeys[keys[a].key] = true;
+  var devices = [], removedAdminDev = 0, removedOrphan = 0, removedOld = 0, devRoles = 0;
+  for (var d = 1; d < dv.length; d++) {
+    if (!dv[d][0]) continue;
+    var dRoleRaw = String(dv[d][4] || '').trim();
+    var dRole = normRole(dRoleRaw);
+    if (dRole === 'admin') { removedAdminDev++; continue; }
+    var dKey = String(dv[d][3] || '');
+    if (!dKey || !activeKeys[dKey]) { removedOrphan++; continue; }
+    var dBlocked = isTrueCell(dv[d][10]);
+    var dLast = Number(dv[d][9]) || 0;
+    if (dBlocked && dLast && (now - dLast) > OLD_MS) { removedOld++; continue; }
+    if (dRoleRaw.toLowerCase() !== dRole) devRoles++;
+    var drow = dv[d].slice(0);
+    while (drow.length < DEVICE_HEADER.length) drow.push('');
+    drow[4] = dRole || 'master';
+    devices.push(drow);
+  }
+
+  /* ключи, неактивные и не используемые ни одним устройством, — удаляем */
+  var usedKeys = {};
+  for (var u = 0; u < devices.length; u++) usedKeys[String(devices[u][3])] = true;
+  var keptKeys = [], removedInactive = 0, unusedActive = 0;
+  for (var t = 0; t < keys.length; t++) {
+    if (!keys[t].active && !usedKeys[keys[t].key]) { removedInactive++; continue; }
+    if (keys[t].active && !usedKeys[keys[t].key]) unusedActive++;
+    keptKeys.push(keys[t]);
+  }
+  keptKeys.sort(function (x, y) {
+    var rx = (ROLE_ORDER[x.role] != null) ? ROLE_ORDER[x.role] : 9;
+    var ry = (ROLE_ORDER[y.role] != null) ? ROLE_ORDER[y.role] : 9;
+    if (rx !== ry) return rx - ry;
+    return String(x.name || '').localeCompare(String(y.name || ''), 'ru');
+  });
+  devices.sort(function (x, y) {
+    return String(x[1] || '').localeCompare(String(y[1] || ''), 'ru');
+  });
+
+  /* --- запись --- */
+  var krows = [KEY_HEADER];
+  for (var kk = 0; kk < keptKeys.length; kk++) {
+    var k1 = keptKeys[kk];
+    krows.push([k1.key, k1.role, k1.name, k1.active ? true : false, k1.section]);
+  }
+  ksh.clear();
+  ksh.getRange(1, 1, krows.length, KEY_HEADER.length).setValues(krows);
+
+  var drows = [DEVICE_HEADER];
+  for (var dd = 0; dd < devices.length; dd++) drows.push(devices[dd]);
+  dsh.clear();
+  dsh.getRange(1, 1, drows.length, DEVICE_HEADER.length).setValues(drows);
+
+  report.unshift(
+    'Порядок наведён:',
+    '- _keys: ' + keptKeys.length + ' ключ(ей); удалено: админ-строк ' + removedAdminKeys
+      + ', неактивных без устройств ' + removedInactive + ', пустых строк ' + removedEmpty
+      + '; старых ролей переведено ' + convertedRoles,
+    '- _devices: ' + devices.length + ' устройств(о); удалено: админ-устройств ' + removedAdminDev
+      + ', с недействительным ключом ' + removedOrphan + ', отключённых > 30 дней ' + removedOld
+      + '; ролей переведено ' + devRoles,
+    '- активных ключей без устройств: ' + unusedActive
+      + ' (можно удалить в приложении: «Люди → Коды входа»)'
+  );
+  var text = report.join('\n');
+  Logger.log(text);
+  try { SpreadsheetApp.getUi().alert(text); } catch (e) { /* окно недоступно — смотрите Журнал */ }
+  return text;
 }
 

@@ -92,11 +92,21 @@
       var invName = 'Иванов И.И.';
       var invSec = 'Цех 1';
 
-      /* ---------- 1. Первый запуск: экран подключения ---------- */
+      /* ---------- 1. Первый запуск: экран подключения (две вкладки) ---------- */
       await waitFor(function () { return D.getElementById('conn-overlay').classList.contains('open') && D.getElementById('cn-url'); }, 5000, 'connect sheet');
-      check('1. fresh start: connect sheet with URL, key, local-mode link, no cancel',
-        !!D.getElementById('cn-key') && !!D.getElementById('cn-local') && !D.getElementById('cn-cancel'));
+      check('1. fresh start: connect sheet with tabs, staff pane, local-mode link, no cancel',
+        !!D.getElementById('cn-key') && !!D.getElementById('cn-local') && !D.getElementById('cn-cancel')
+        && !!D.getElementById('cn-tabs') && D.querySelectorAll('[data-cn-tab]').length === 2
+        && D.getElementById('cn-pane-staff').hidden === false && D.getElementById('cn-pane-admin').hidden === true);
+      check('1a. admin tab present with login/password fields', !!D.getElementById('cn-login')
+        && !!D.getElementById('cn-pass') && !!D.getElementById('cn-admin-ok'));
       check('1b. not configured, role not admin', !W.Sync.isConfigured() && !D.getElementById('role-toggle').classList.contains('role-admin'));
+      D.querySelector('[data-cn-tab="admin"]').click();
+      await sleep(80);
+      check('1b2. switching tabs: admin pane shown, staff pane hidden',
+        D.getElementById('cn-pane-admin').hidden === false && D.getElementById('cn-pane-staff').hidden === true);
+      D.querySelector('[data-cn-tab="staff"]').click();
+      await sleep(80);
 
       /* неверный ключ: ошибка, настройки не сохраняются */
       D.getElementById('cn-url').value = SYNC_URL;
@@ -108,21 +118,21 @@
         'err=' + D.getElementById('cn-error').textContent);
 
       /* вставка ссылки-приглашения */
-      var inviteLink = location.origin + '/#/join?u=' + encodeURIComponent(SYNC_URL) + '&k=test-operator&n='
+      var inviteLink = location.origin + '/#/join?u=' + encodeURIComponent(SYNC_URL) + '&k=test-master&n='
         + encodeURIComponent(invName) + '&s=' + encodeURIComponent(invSec);
       D.querySelector('.cn-details').open = true;
       D.getElementById('cn-invite').value = inviteLink;
       D.getElementById('cn-invite-apply').click();
       await sleep(120);
       check('1d. pasted invite link fills URL and key',
-        D.getElementById('cn-url').value === SYNC_URL && D.getElementById('cn-key').value === 'test-operator',
+        D.getElementById('cn-url').value === SYNC_URL && D.getElementById('cn-key').value === 'test-master',
         D.getElementById('cn-url').value + ' | ' + D.getElementById('cn-key').value);
 
-      /* ---------- 2. Подключение по ключу оператора + профиль ---------- */
+      /* ---------- 2. Подключение по ключу мастера участка + профиль ---------- */
       D.getElementById('cn-ok').click();
       await waitFor(function () { return D.getElementById('pf-name'); }, 12000, 'profile step after connect');
-      check('2. operator key accepted: role from server, profile step prefilled from invite',
-        W.Sync.getStatus().role === 'operator'
+      check('2. master key accepted: role from server, profile step prefilled from invite',
+        W.Sync.getStatus().role === 'master'
         && D.getElementById('pf-name').value === invName && D.getElementById('pf-section').value === invSec,
         'role=' + W.Sync.getStatus().role + ' name=' + D.getElementById('pf-name').value + ' sec=' + D.getElementById('pf-section').value);
       D.getElementById('pf-ok').click();
@@ -130,7 +140,7 @@
       var prof = {};
       try { prof = JSON.parse(W.localStorage.getItem('fj_profile') || '{}'); } catch (e) { prof = {}; }
       check('3. profile saved to fj_profile', prof.name === invName && prof.sectionName === invSec, JSON.stringify(prof));
-      check('3b. operator UI: role button not admin, no «Люди» tab', !D.getElementById('role-toggle').classList.contains('role-admin')
+      check('3b. master UI: role button not admin, no «Люди» tab', !D.getElementById('role-toggle').classList.contains('role-admin')
         && D.getElementById('nav-users').style.display === 'none');
 
       /* ---------- 4. Устройство появилось в _devices ---------- */
@@ -139,85 +149,130 @@
       var d1 = await waitDump(function (d) { var r = devRow(d, devId); return r && r.name === invName && r.section === invSec; }, 8000, 'device row');
       var row1 = devRow(d1, devId);
       check('4. device tracked in _devices (name, section, role, key, platform)',
-        !!row1 && row1.role === 'operator' && row1.key === 'test-operator' && !!row1.platform && row1.appVersion === '1.0',
+        !!row1 && row1.role === 'master' && row1.key === 'test-master' && !!row1.platform && row1.appVersion === '1.0',
         JSON.stringify(row1));
       check('4b. clientInfo carries profile', W.Sync.clientInfo().name === invName && W.Sync.clientInfo().section === invSec);
 
-      /* ---------- 5. Кнопка роли — карточка аккаунта; смена ключа вручную ---------- */
+      /* ---------- 5. Кнопка роли — карточка аккаунта; вход администратора по логину/паролю ---------- */
       D.getElementById('role-toggle').click();
       await waitFor(function () { return D.getElementById('conn-overlay').classList.contains('open') && D.getElementById('acc-key'); }, 3000, 'account sheet');
-      check('5. key mode: role button opens account sheet, no role switching',
-        !D.querySelector('[data-role-opt]') && !!D.getElementById('acc-profile') && !!D.getElementById('acc-key'));
+      check('5. key mode: role button opens account sheet (employee: own code shown), no role switching',
+        !D.querySelector('[data-role-opt]') && !!D.getElementById('acc-profile') && !!D.getElementById('acc-key')
+        && !!D.getElementById('acc-code') && !D.getElementById('acc-creds'));
       D.getElementById('acc-key').click();
       await waitFor(function () { return D.getElementById('cn-url') && D.getElementById('cn-ok'); }, 3000, 'connect sheet from account');
       check('5b. change key sheet: URL prefilled, cancel available',
         D.getElementById('cn-url').value === SYNC_URL && !!D.getElementById('cn-cancel'));
-      D.getElementById('cn-key').value = CODE;
-      D.getElementById('cn-ok').click();
-      await waitFor(function () { return W.Sync.getStatus().role === 'admin'; }, 10000, 'role admin after key change');
+
+      /* вкладка «Администратор»: неверный пароль → ошибка; верный → роль admin */
+      D.querySelector('[data-cn-tab="admin"]').click();
+      await sleep(100);
+      D.getElementById('cn-url2').value = SYNC_URL;
+      D.getElementById('cn-login').value = 'admin';
+      D.getElementById('cn-pass').value = 'wrong-pass';
+      D.getElementById('cn-admin-ok').click();
+      await waitFor(function () { return (D.getElementById('cn-admin-error').textContent || '').length > 0; }, 8000, 'admin login error');
+      check('5c. admin login: wrong password rejected (error shown, still employee)',
+        D.getElementById('cn-admin-error').textContent.indexOf('Неверный логин или пароль') !== -1
+        && W.Sync.getStatus().role !== 'admin',
+        'err=' + D.getElementById('cn-admin-error').textContent);
+      D.getElementById('cn-pass').value = 'secret1';
+      D.getElementById('cn-admin-ok').click();
+      await waitFor(function () { return W.Sync.getStatus().role === 'admin'; }, 10000, 'role admin after login');
       await sleep(250);
-      check('5c. admin key: role admin, «Люди» tab visible, overlay closed',
+      check('5d. admin login by login/password: role admin, «Люди» visible, overlay closed',
         D.getElementById('role-toggle').classList.contains('role-admin')
         && D.getElementById('nav-users').style.display !== 'none'
         && !D.getElementById('conn-overlay').classList.contains('open'),
         'role=' + W.Sync.getStatus().role);
-      /* ---------- 6. Быстрое подключение: QR и ссылка-приглашение ---------- */
-      W.location.hash = '#/summary';
-      await waitFor(function () { return D.getElementById('qc-card'); }, 5000, 'quick connect card');
-      await sleep(150);
-      check('6. summary: quick connect card for admin', !!D.getElementById('qc-key') && !!D.getElementById('qc-make'));
-      D.getElementById('qc-key').value = 'test-executor';
-      D.getElementById('qc-name').value = 'Сидоров С.С.';
-      D.getElementById('qc-make').click();
+      check('5e. admin login stored the admin key in config', W.Sync.getConfig().code === CODE, 'code=' + W.Sync.getConfig().code);
+
+      /* ---------- 6. Логин и пароль администратора: смена в карточке аккаунта ---------- */
+      D.getElementById('role-toggle').click();
+      await waitFor(function () { return D.getElementById('conn-overlay').classList.contains('open') && D.getElementById('acc-creds'); }, 3000, 'admin account sheet');
+      check('6. admin account sheet: credentials button, personal code not shown',
+        !!D.getElementById('acc-creds') && !D.getElementById('acc-code'));
+      D.getElementById('acc-creds').click();
+      await waitFor(function () { return !!D.getElementById('ac-login'); }, 3000, 'credentials sheet');
+      D.getElementById('ac-login').value = 'admin2';
+      D.getElementById('ac-pass').value = 'secret2';
+      D.getElementById('ac-pass2').value = 'secret2';
+      D.getElementById('ac-ok').click();
+      await waitFor(function () { return !D.getElementById('conn-overlay').classList.contains('open'); }, 5000, 'credentials saved');
+      var lOk = null, lOld = null;
+      try { lOk = await W.Sync.adminLogin('admin2', 'secret2'); } catch (e8) { lOk = { err: (e8 && e8.message) || String(e8) }; }
+      try { lOld = await W.Sync.adminLogin('admin', 'secret1'); } catch (e9) { lOld = { err: (e9 && e9.message) || String(e9) }; }
+      check('6b. admin_set_credentials: new login works, old one rejected',
+        !!lOk && lOk.ok === true && lOk.key === CODE && !!lOld && !!lOld.err && lOld.err.indexOf('Неверный логин') !== -1,
+        JSON.stringify({ ok: lOk && lOk.ok, old: lOld && (lOld.err || lOld.ok) }));
+
+      /* ---------- 7. «Люди» → «Новый сотрудник»: пул ролей, код, QR, ссылка ---------- */
+      W.location.hash = '#/users';
+      await waitFor(function () { return !!D.getElementById('nu-role-seg') && !!D.getElementById('nu-name'); }, 8000, 'users screen');
+      await waitFor(function () { return D.querySelectorAll('.user-card').length >= 1; }, 8000, 'users list loaded');
       await sleep(200);
-      var qcLink = D.getElementById('qc-link').textContent;
-      check('6b. invite link carries url, key and name',
-        qcLink.indexOf('#/join?u=' + SYNC_URL + '&k=test-executor') !== -1
-        && qcLink.indexOf('&n=Сидоров%20С.С.') !== -1, qcLink);
-      var qcCanvas = D.getElementById('qc-qr');
-      check('6c. QR drawn on canvas', !!qcCanvas && qcCanvas.width > 100 && !D.getElementById('qc-result').hidden,
-        'w=' + (qcCanvas && qcCanvas.width));
-      check('6d. invite link length fits QR v13 (<= 331 bytes)', qcLink.length < 340, 'len=' + qcLink.length);
+      var segs = D.querySelectorAll('#nu-role-seg [data-nu-role]');
+      var segRoles = [];
+      for (var si = 0; si < segs.length; si++) segRoles.push(segs[si].getAttribute('data-nu-role'));
+      check('7. role pool in «Новый сотрудник»: exactly chief/master/executor, no admin',
+        segRoles.join(',') === 'chief,master,executor', segRoles.join(','));
+      D.getElementById('nu-name').value = 'Кузнецов К.К.';
+      D.getElementById('nu-create').click();
+      await sleep(200);
+      check('7a. role not chosen: error, no key created',
+        (D.getElementById('nu-error').textContent || '').indexOf('Выберите роль') !== -1 && !D.getElementById('nu-result'),
+        D.getElementById('nu-error').textContent);
+      D.querySelector('#nu-role-seg [data-nu-role="executor"]').click();
+      D.getElementById('nu-create').click();
+      await waitFor(function () { return !!D.getElementById('nu-result') && !!D.getElementById('nu-key'); }, 6000, 'new user result');
+      var nuKey = D.getElementById('nu-key').textContent.trim();
+      var dNu = await dumpMock();
+      check('7b. UI «Новый сотрудник»: executor key, QR and invite link shown',
+        /^[0-9a-f]{16}$/.test(nuKey) && !!dNu.keys[nuKey] && dNu.keys[nuKey].role === 'executor'
+        && dNu.keys[nuKey].name === 'Кузнецов К.К.' && D.getElementById('nu-qr').width > 100
+        && D.getElementById('nu-link').textContent.indexOf('&k=' + nuKey) !== -1,
+        'key=' + nuKey + ' w=' + D.getElementById('nu-qr').width);
+      check('7c. invite link length fits QR v13 (<= 331 bytes)', D.getElementById('nu-link').textContent.length < 340,
+        'len=' + D.getElementById('nu-link').textContent.length);
+      var rNoName = await W.Sync.userCreate('', '', 'chief');
+      var dNN = await dumpMock();
+      check('7d. user_create without name: key with role chief, empty name (employee fills at first login)',
+        !!rNoName && !!rNoName.key && !!dNN.keys[rNoName.key] && dNN.keys[rNoName.key].role === 'chief'
+        && dNN.keys[rNoName.key].name === '', JSON.stringify(dNN.keys[rNoName.key]));
+      var rAdm = await W.Sync._requestJson(SYNC_URL, { v: 1, code: CODE, action: 'user_create', name: 'X', section: '', role: 'admin' });
+      check('7e. server rejects admin role in user_create', !!rAdm && rAdm.ok === false && rAdm.error === 'bad_request', JSON.stringify(rAdm));
 
-      /* ---------- 7. Переход по ссылке-приглашению (#/join) ---------- */
-      W.location.hash = qcLink.slice(qcLink.indexOf('#'));
-      await waitFor(function () { return D.getElementById('cn-key') && D.getElementById('cn-key').value === 'test-executor'; }, 5000, 'join prefilled');
-      check('7. #/join link prefills executor key and shows invite info',
-        D.getElementById('cn-url').value === SYNC_URL
-        && (D.getElementById('cn-invite-info') ? D.getElementById('cn-invite-info').textContent.indexOf('Сидоров') !== -1 : false));
-      D.getElementById('cn-ok').click();
-      await waitFor(function () { return W.Sync.getStatus().role === 'executor'; }, 10000, 'role executor after join');
-      await waitFor(function () { return D.getElementById('pf-name'); }, 5000, 'profile after invite');
-      check('7b. joined by executor invite: role executor; profile keeps current name',
-        W.Sync.getStatus().role === 'executor' && D.getElementById('pf-name').value === invName,
-        'role=' + W.Sync.getStatus().role + ' name=' + D.getElementById('pf-name').value);
-      D.getElementById('pf-skip').click();
-      await waitFor(function () { return !D.getElementById('conn-overlay').classList.contains('open'); }, 3000, 'profile skipped');
-      check('7c. executor: «Люди» tab hidden', D.getElementById('nav-users').style.display === 'none');
-      await W.Sync.syncNow();
-      check('7d. executor key works: sync ok', W.Sync.getStatus().phase === 'ok' && W.Sync.getConfig().code === 'test-executor');
-
-      /* второе (чужое) устройство — для проверок смены роли и блокировки */
-      await W.Sync._requestJson(SYNC_URL, { v: 1, code: 'test-operator', since: null, changes: null,
+      /* второе (чужое) устройство с общим ключом мастера — для смены роли и блокировки */
+      await W.Sync._requestJson(SYNC_URL, { v: 1, code: 'test-master', since: null, changes: null,
         client: { id: 'other-dev-1', name: 'Петров П.П.', section: 'Цех 2', platform: 'Android', appVersion: '1.0' } });
 
-      /* ---------- 8. «Пользователи»: список устройств и ключей ---------- */
-      W.Sync.setConfig(SYNC_URL, CODE);
-      await W.Sync.syncNow();
-      await waitFor(function () { return W.Sync.getStatus().role === 'admin'; }, 5000, 'admin again');
-      await sleep(150);
-      W.location.hash = '#/users';
-      await waitFor(function () { return !!D.querySelector('.user-card'); }, 8000, 'users list');
-      var cardTxt = D.querySelector('.user-card').textContent;
+      /* ---------- 8. «Люди»: список сотрудников и кодов входа ---------- */
+      D.getElementById('users-refresh').click();
+      await waitFor(function () { return !!D.querySelector('.user-card[data-device="other-dev-1"]'); }, 8000, 'users list');
+      await sleep(200);
+      var otherCard = D.querySelector('.user-card[data-device="other-dev-1"]');
       var usersTxt = D.getElementById('app').textContent;
-      check('8. users list: device card shows name, section and role',
-        cardTxt.indexOf(invName) !== -1 && cardTxt.indexOf(invSec) !== -1 && cardTxt.indexOf('Администратор') !== -1,
-        cardTxt.slice(0, 160));
-      check('8b. users list: own-device mark and keys from _keys',
-        cardTxt.indexOf('это устройство') !== -1 && usersTxt.indexOf(CODE) !== -1
-        && usersTxt.indexOf('test-operator') !== -1 && usersTxt.indexOf('test-executor') !== -1);
+      check('8. employee card: name, section, role and code name',
+        otherCard.textContent.indexOf('Петров П.П.') !== -1 && otherCard.textContent.indexOf('Цех 2') !== -1
+        && otherCard.textContent.indexOf('Мастер участка') !== -1,
+        otherCard.textContent.slice(0, 160));
+      var selRoles = [];
+      var sel0 = otherCard.querySelector('.user-role-sel');
+      for (var vi = 0; vi < sel0.options.length; vi++) selRoles.push(sel0.options[vi].value);
+      check('8a. role select in card: only chief/master/executor', selRoles.join(',') === 'chief,master,executor', selRoles.join(','));
+      check('8b. admin is not listed: no admin card, admin key not in «Коды входа»',
+        usersTxt.indexOf('Администратор') === -1 && usersTxt.indexOf(CODE) === -1,
+        'cards=' + D.querySelectorAll('.user-card').length);
+      check('8c. keys list: new key shown with delete button (unused), used keys marked',
+        usersTxt.indexOf(nuKey) !== -1 && !!D.querySelector('[data-key-del="' + nuKey + '"]')
+        && usersTxt.indexOf('используется') !== -1);
+      await W.Sync._requestJson(SYNC_URL, { v: 1, code: CODE, since: null, changes: null,
+        client: { id: 'admin-dev-x', name: 'Админ', platform: 'Win', appVersion: '1.0' } });
+      var dNoAdm = await dumpMock();
+      check('8d. admin device is not tracked in _devices (login from any device, no row)',
+        devRow(dNoAdm, 'admin-dev-x') === null, JSON.stringify(devRow(dNoAdm, 'admin-dev-x')));
 
-      /* ---------- 9. Смена роли ЧУЖОМУ устройству → персональный ключ ---------- */
+      /* ---------- 9. Смена роли ЧУЖОМУ устройству: общий ключ → персональный newKey ---------- */
       var otherCard = D.querySelector('.user-card[data-device="other-dev-1"]');
       var sel = otherCard.querySelector('.user-role-sel');
       sel.value = 'executor';
@@ -225,18 +280,17 @@
       var d2 = await waitDump(function (d) { var r = devRow(d, 'other-dev-1'); return r && r.newKey && r.role === 'executor'; }, 8000, 'pending newKey');
       var row2 = devRow(d2, 'other-dev-1');
       var newKeyVal = row2.newKey;
-      check('9. role change: pending newKey set (not the admin key), key added to _keys',
-        !!newKeyVal && newKeyVal !== CODE && Object.keys(d2.keys || {}).indexOf(newKeyVal) !== -1
-        && Object.keys(d2.keys || {}).length === 4,
-        'nk=' + newKeyVal + ' keys=' + Object.keys(d2.keys || {}).length);
-      await waitFor(function () { var c = D.querySelector('.user-card[data-device="other-dev-1"]'); return c && c.textContent.indexOf('новый ключ') !== -1; }, 5000, 'pending badge');
-      check('9b. other device card shows «новый ключ» badge', true);
+      check('9. shared key role change: pending newKey set (not the admin key), new key in _keys',
+        !!newKeyVal && newKeyVal !== CODE && !!d2.keys[newKeyVal] && d2.keys[newKeyVal].role === 'executor',
+        'nk=' + newKeyVal);
+      await waitFor(function () { var c = D.querySelector('.user-card[data-device="other-dev-1"]'); return c && c.textContent.indexOf('новый код') !== -1; }, 5000, 'pending badge');
+      check('9b. other device card shows «новый код» badge', true);
       var audRole = (d2.audit || []).filter(function (x) { return x.op === 'set_role:executor' && x.id === 'other-dev-1'; });
-      check('9c. audit log records admin role change', audRole.length === 1 && audRole[0].keyName === invName && audRole[0].role === 'admin',
-        JSON.stringify(audRole).slice(0, 160));
+      check('9c. audit log records admin role change', audRole.length === 1 && audRole[0].role === 'admin'
+        && audRole[0].keyName === 'Администратор', JSON.stringify(audRole).slice(0, 160));
 
       /* доставка нового ключа этому устройству при его следующей синхронизации */
-      var deliv = await W.Sync._requestJson(SYNC_URL, { v: 1, code: 'test-operator', since: null, changes: null,
+      var deliv = await W.Sync._requestJson(SYNC_URL, { v: 1, code: 'test-master', since: null, changes: null,
         client: { id: 'other-dev-1', name: 'Петров П.П.', section: 'Цех 2', platform: 'Android', appVersion: '1.0' } });
       check('10. newKey delivered to the device on next sync',
         !!deliv && deliv.ok === true && deliv.newKey === newKeyVal && deliv.newRole === 'executor',
@@ -259,7 +313,7 @@
       await waitFor(function () { var c = D.querySelector('.user-card[data-device="other-dev-1"]'); return c && c.textContent.indexOf('отключено') !== -1; }, 5000, 'blocked badge');
       check('11. block other device: server row blocked, card shows «отключено»', true);
       var audBlock = (dBlock.audit || []).filter(function (x) { return x.op === 'block' && x.id === 'other-dev-1'; });
-      check('11a. audit log records block action', audBlock.length === 1 && audBlock[0].keyName === invName,
+      check('11a. audit log records block action', audBlock.length === 1 && audBlock[0].keyName === 'Администратор',
         JSON.stringify(audBlock).slice(0, 160));
       var blkResp = await W.Sync._requestJson(SYNC_URL, { v: 1, code: newKeyVal, since: null, changes: null,
         client: { id: 'other-dev-1', name: 'Петров П.П.', section: 'Цех 2', platform: 'Android', appVersion: '1.0' } });
@@ -271,62 +325,65 @@
         client: { id: 'other-dev-1', name: 'Петров П.П.', section: 'Цех 2', platform: 'Android', appVersion: '1.0' } });
       check('11c. unblocked device syncs again', !!okResp && okResp.ok === true);
 
-      /* ---------- 12. Права: действия администратора недоступны с другим ключом ---------- */
-      W.Sync.setConfig(SYNC_URL, 'test-operator');
+      /* ---------- 11d. Смена роли при ЛИЧНОМ ключе: правится строка _keys, новый ключ не создаётся ---------- */
+      await waitFor(function () { return !!D.querySelector('.user-card[data-device="other-dev-1"] [data-role-sel]'); }, 8000, 'users for inplace');
+      await sleep(150);
+      var keysBefore = Object.keys((await dumpMock()).keys || {}).length;
+      var cardIn = D.querySelector('.user-card[data-device="other-dev-1"]');
+      cardIn.querySelector('.user-role-sel').value = 'chief';
+      cardIn.querySelector('[data-role-apply]').click();
+      var dIn = await waitDump(function (d) { var r = devRow(d, 'other-dev-1'); return r && r.role === 'chief' && !r.newKey; }, 8000, 'inplace role');
+      var keysAfter = Object.keys(dIn.keys || {}).length;
+      check('11d. personal key role change is in-place: same key now chief, no new key added',
+        !!dIn.keys[newKeyVal] && dIn.keys[newKeyVal].role === 'chief' && keysAfter === keysBefore,
+        'keys ' + keysBefore + '->' + keysAfter + ' role=' + (dIn.keys[newKeyVal] && dIn.keys[newKeyVal].role));
+      var inResp = await W.Sync._requestJson(SYNC_URL, { v: 1, code: newKeyVal, since: null, changes: null,
+        client: { id: 'other-dev-1', name: 'Петров П.П.', section: 'Цех 2', platform: 'Android', appVersion: '1.0' } });
+      check('11e. device with the same key gets new role from server, no newKey',
+        !!inResp && inResp.ok === true && inResp.role === 'chief' && !inResp.newKey,
+        JSON.stringify({ role: inResp && inResp.role, nk: inResp && inResp.newKey }));
+
+      /* ---------- 12. Права: действия администратора недоступны с ключом сотрудника ---------- */
+      W.Sync.setConfig(SYNC_URL, 'test-master');
       var forb = '';
       try { await W.Sync.usersList(); } catch (e4) { forb = (e4 && e4.message) ? e4.message : String(e4); }
-      check('12. operator key cannot call admin actions', forb.indexOf('Недостаточно прав') !== -1, 'err=' + forb);
-      W.Sync.setConfig(SYNC_URL, CODE);
-
-      /* ---------- 13. Своё устройство защищено; последний админ защищён ---------- */
+      check('12. master key cannot call admin actions', forb.indexOf('Недостаточно прав') !== -1, 'err=' + forb);
       W.Sync.setConfig(SYNC_URL, CODE);
       await W.Sync.syncNow();
-      await waitFor(function () { return W.Sync.getStatus().role === 'admin'; }, 5000, 'admin for self checks');
+      await waitFor(function () { return W.Sync.getStatus().role === 'admin'; }, 6000, 'admin for delete checks');
       await sleep(200);
-      W.location.hash = '#/journal';
-      await sleep(120);
-      W.location.hash = '#/users';
-      await waitFor(function () { return !!D.querySelector('.user-card') && !!D.getElementById('nu-name'); }, 8000, 'users list for self checks');
-      var ownCard = D.querySelector('.user-card[data-device="' + devId + '"]');
-      check('13. own card: no role/block controls, hint shown', !!ownCard
-        && !ownCard.querySelector('[data-block]') && !ownCard.querySelector('[data-role-apply]') && !ownCard.querySelector('.user-role-sel')
-        && ownCard.textContent.indexOf('Это ваше устройство') !== -1);
-      var selfErr = '';
-      try { await W.Sync.userSetBlocked(devId, true); } catch (e5) { selfErr = (e5 && e5.message) ? e5.message : String(e5); }
-      var selfErr2 = '';
-      try { await W.Sync.userSetRole(devId, 'operator'); } catch (e6) { selfErr2 = (e6 && e6.message) ? e6.message : String(e6); }
-      check('13b. server rejects self block / self role change',
-        selfErr.indexOf('Это ваше устройство') !== -1 && selfErr2.indexOf('Это ваше устройство') !== -1,
-        'block=' + selfErr + ' | role=' + selfErr2);
-      var lastA = await W.Sync._requestJson(SYNC_URL, { v: 1, code: CODE, action: 'user_set_blocked', deviceId: devId, blocked: true, clientId: 'another-admin-dev' });
-      var lastR = await W.Sync._requestJson(SYNC_URL, { v: 1, code: CODE, action: 'user_set_role', deviceId: devId, role: 'operator', clientId: 'another-admin-dev' });
-      check('13c. last admin device cannot be blocked or demoted',
-        !!lastA && lastA.ok === false && lastA.error === 'last_admin'
-        && !!lastR && lastR.ok === false && lastR.error === 'last_admin',
-        JSON.stringify(lastA) + ' / ' + JSON.stringify(lastR));
 
-      /* ---------- 14. Новый сотрудник (аккаунт): код входа, QR, вход после «переустановки» ---------- */
+      /* ---------- 13. Удаление: код входа (key_delete) и устройство (user_delete) ---------- */
+      var inUseErr = '';
+      try { await W.Sync.keyDelete(newKeyVal); } catch (e5) { inUseErr = (e5 && e5.message) ? e5.message : String(e5); }
+      check('13. key_delete refused while the key is used by a device',
+        inUseErr.indexOf('используется устройством') !== -1, 'err=' + inUseErr);
+      await waitFor(function () { return !!D.getElementById('nu-name') && !!D.querySelector('[data-key-del="' + nuKey + '"]'); }, 8000, 'users for delete');
+      await sleep(150);
+      D.querySelector('[data-key-del="' + nuKey + '"]').click();
+      var dk = await waitDump(function (d) { return !d.keys[nuKey]; }, 8000, 'key deleted');
+      check('13b. UI key_delete removes unused key (audit delete_key)',
+        !dk.keys[nuKey] && (dk.audit || []).some(function (x) { return x.op === 'delete_key' && x.id === nuKey; }));
+      await waitFor(function () { return !!D.querySelector('.user-card[data-device="other-dev-1"] [data-user-del]'); }, 8000, 'users after key delete');
+      D.querySelector('.user-card[data-device="other-dev-1"] [data-user-del]').click();
+      var dd = await waitDump(function (d) { return devRow(d, 'other-dev-1') === null; }, 8000, 'device deleted');
+      check('13c. UI user_delete removes device and its now-unused personal key',
+        !dd.keys[newKeyVal] && (dd.audit || []).some(function (x) { return x.op === 'delete_device' && x.id === 'other-dev-1'; }),
+        'keyStillThere=' + !!dd.keys[newKeyVal]);
+      var nfErr = '';
+      try { await W.Sync.userDelete('no-such-dev'); } catch (e6) { nfErr = (e6 && e6.message) ? e6.message : String(e6); }
+      check('13d. user_delete unknown device: error', nfErr.indexOf('не найдено') !== -1, 'err=' + nfErr);
+
+      /* ---------- 15. Аккаунт сотрудника: вход по коду после «переустановки» ---------- */
       var created = await W.Sync.userCreate('Сидоров С.С.', 'Цех 2', 'executor');
       var dKeys = await dumpMock();
       var ck = created && created.key;
-      check('14. user_create: new personal key with name and section',
+      check('15. user_create: personal key with name, section, role executor',
         !!ck && ck.length === 16 && !!dKeys.keys[ck] && dKeys.keys[ck].role === 'executor'
         && dKeys.keys[ck].name === 'Сидоров С.С.' && dKeys.keys[ck].section === 'Цех 2',
         JSON.stringify(dKeys.keys[ck]));
       var dAud = (dKeys.audit || []).filter(function (x) { return x.op === 'create_user:executor' && x.id === ck; });
-      check('14b. audit log records user creation', dAud.length === 1 && dAud[0].keyName === invName, JSON.stringify(dAud).slice(0, 160));
-      /* форма «Новый сотрудник» в интерфейсе */
-      D.getElementById('nu-name').value = 'Кузнецов К.К.';
-      D.getElementById('nu-role').value = 'operator';
-      D.getElementById('nu-create').click();
-      await waitFor(function () { return !!D.getElementById('nu-result') && !!D.getElementById('nu-key'); }, 6000, 'new user result');
-      var nuKey = D.getElementById('nu-key').textContent.trim();
-      var dNu = await dumpMock();
-      check('14c. UI «Новый сотрудник»: key, QR and invite link shown',
-        /^[0-9a-f]{16}$/.test(nuKey) && !!dNu.keys[nuKey] && dNu.keys[nuKey].role === 'operator'
-        && dNu.keys[nuKey].name === 'Кузнецов К.К.' && D.getElementById('nu-qr').width > 100
-        && D.getElementById('nu-link').textContent.indexOf('&k=' + nuKey) !== -1,
-        'key=' + nuKey + ' w=' + D.getElementById('nu-qr').width);
+      check('15b. audit log records user creation', dAud.length === 1 && dAud[0].role === 'admin', JSON.stringify(dAud).slice(0, 160));
       /* «переустановка»: пустой профиль + вход по коду аккаунта -> роль, имя, участок с сервера */
       W.localStorage.removeItem('fj_profile');
       W.Sync.setConfig(SYNC_URL, ck);
@@ -335,9 +392,35 @@
       await sleep(150);
       var prof2 = {};
       try { prof2 = JSON.parse(W.localStorage.getItem('fj_profile') || '{}'); } catch (e7) { prof2 = {}; }
-      check('14d. login by account code restores role, name and section',
+      check('15c. login by account code restores role, name and section',
         W.Sync.getStatus().role === 'executor' && prof2.name === 'Сидоров С.С.' && prof2.sectionName === 'Цех 2',
         JSON.stringify(prof2));
+
+      /* ---------- 16. Переход по ссылке-приглашению (#/join) ---------- */
+      W.Sync.setConfig(SYNC_URL, CODE);
+      await W.Sync.syncNow();
+      await waitFor(function () { return W.Sync.getStatus().role === 'admin'; }, 6000, 'admin before join test');
+      var inv2 = await W.Sync.userCreate('Зайцев З.З.', 'Цех 3', 'chief');
+      W.localStorage.removeItem('fj_profile');
+      var link2 = location.origin + '/#/join?u=' + encodeURIComponent(SYNC_URL) + '&k=' + inv2.key
+        + '&n=' + encodeURIComponent('Зайцев З.З.') + '&s=' + encodeURIComponent('Цех 3');
+      W.location.hash = link2.slice(link2.indexOf('#'));
+      await waitFor(function () { return D.getElementById('cn-key') && D.getElementById('cn-key').value === inv2.key; }, 6000, 'join prefilled');
+      check('16. #/join link prefills chief key and shows invite info',
+        D.getElementById('cn-url').value === SYNC_URL
+        && !!D.getElementById('cn-invite-info') && D.getElementById('cn-invite-info').textContent.indexOf('Зайцев') !== -1,
+        'url=' + (D.getElementById('cn-url') && D.getElementById('cn-url').value));
+      D.getElementById('cn-ok').click();
+      await waitFor(function () { return W.Sync.getStatus().role === 'chief'; }, 10000, 'role chief after join');
+      await waitFor(function () { return !!D.getElementById('pf-name'); }, 6000, 'profile after invite');
+      check('16b. joined by chief invite: role chief, profile prefilled from invite',
+        W.Sync.getStatus().role === 'chief' && D.getElementById('pf-name').value === 'Зайцев З.З.'
+        && D.getElementById('pf-section').value === 'Цех 3',
+        'role=' + W.Sync.getStatus().role + ' name=' + D.getElementById('pf-name').value);
+      D.getElementById('pf-ok').click();
+      await waitFor(function () { return !D.getElementById('conn-overlay').classList.contains('open'); }, 4000, 'profile after join closed');
+      check('16c. chief UI: «Люди» hidden, role button not admin', D.getElementById('nav-users').style.display === 'none'
+        && !D.getElementById('role-toggle').classList.contains('role-admin'));
 
       log('TOTAL: ' + okCount + ' OK, ' + failCount + ' FAIL');
       log('ALL DONE');

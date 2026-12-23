@@ -85,7 +85,7 @@
       log('8. operator summary no export: ' + (!D.getElementById('btn-csv') ? 'OK' : 'FAIL'));
       W.location.hash = '#/sections';
       await sleep(400);
-      log('9. operator sections denied: ' + (txt().indexOf('Только для администратора') !== -1 ? 'OK' : 'FAIL'));
+      log('9. operator sections denied: ' + (txt().indexOf('Участки меняют начальник цеха') !== -1 ? 'OK' : 'FAIL'));
 
       // 8. Оператор создаёт заявку
       W.location.hash = '#/add';

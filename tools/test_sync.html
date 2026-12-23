@@ -149,34 +149,48 @@
         'sent=' + res.sent + ' recv=' + res.recv);
       check('9. photos not sent to table', !!mRec && Array.isArray(mRec.photos) && mRec.photos.length === 0);
       check('10. pending cleared after push', W.Sync.pendingCount() === 0);
-      var devA = W.Sync.getDeviceId();
       var audA = dump.audit || [];
-      check('10b. audit log records applied changes (key, role, device, op)',
+      check('10b. audit log records applied changes (key, role, op; admin is not tracked as a device)',
         audA.length === 3
-        && audA.every(function (x) { return x.keyName === 'Администратор' && x.role === 'admin' && x.deviceId === devA && x.op === 'create'; }),
+        && audA.every(function (x) { return x.keyName === 'Администратор' && x.role === 'admin' && x.op === 'create'; })
+        && audA.every(function (x) { return x.deviceId === ''; }),
         JSON.stringify(audA).slice(0, 200));
       check('11. summary status line updated',
         D.getElementById('sync-status-line').textContent.indexOf('Синхронизировано') !== -1,
         D.getElementById('sync-status-line').textContent);
 
-      /* ---------- Устройство B: новое устройство, первая синхронизация с непустой таблицей ---------- */
+      /* ---------- Устройство B: новое устройство, первая синхронизация с непустой таблицей ----------
+         Таблица — источник правды: локальные данные устройства (даже не демо) заменяются
+         данными таблицы и НЕ отправляются (pull-only). */
       await loadApp('admin');
       var bRaw0 = await W.DB.getAllRaw('records');
       check('12. device B seeded demo again', bRaw0.length === 2 && bRaw0[0].demo === true, 'n=' + bRaw0.length);
+      var bLocalSec = { id: 'sec-local-b', name: 'Старый участок устройства B', code: 'СТ', responsible: '', active: true };
+      await W.DB.put('sections', bLocalSec);
+      check('12b. device B has local non-demo data before connect', W.Sync.pendingCount() === 1, 'pending=' + W.Sync.pendingCount());
       W.Sync.setConfig(SYNC_URL, CODE);
       res = await W.Sync.syncNow();
       var bRecs = await W.DB.getAll('records');
       var bSecs = await W.DB.getAll('sections');
       var bCabs = await W.DB.getAll('cabinets');
-      check('13. device B first sync: pulled table, demo removed',
+      check('13. device B first sync: pulled table, local replaced (pull-only)',
         res.sent === 0 && res.recv === 3 && bRecs.length === 1 && bSecs.length === 1 && bCabs.length === 1
         && bRecs[0].description === rec.description,
-        'sent=' + res.sent + ' recv=' + res.recv + ' recs=' + bRecs.length);
+        'sent=' + res.sent + ' recv=' + res.recv + ' recs=' + bRecs.length + ' secs=' + bSecs.length);
+      dump = await dumpMock();
+      check('13b. local-only section of device B not in table, queue cleared',
+        !recById(bSecs, 'sec-local-b') && !recById(mockStore(dump, 'sections'), 'sec-local-b') && W.Sync.pendingCount() === 0,
+        'pending=' + W.Sync.pendingCount());
       var bRaw1 = await W.DB.getAllRaw('records');
       check('14. no demo objects left on device B', bRaw1.every(function (x) { return !x.demo; }));
       await sleep(300);
       check('15. journal screen shows pulled record',
         D.getElementById('journal-list').textContent.indexOf('Тест синхронизации') !== -1);
+      var bBanner = D.querySelectorAll('#alerts .alert-banner');
+      check('15b. banner shown for new open record received from table',
+        bBanner.length >= 1 && bBanner[0].textContent.indexOf('Неисправность') !== -1
+        && bBanner[0].textContent.indexOf('ТЩ-1') !== -1,
+        'n=' + bBanner.length + ' txt=' + (bBanner[0] ? bBanner[0].textContent.slice(0, 80) : ''));
 
       /* ---------- Устройство B: исполнитель заполнил «Что сделано» и закрыл ---------- */
       var tEdit = Date.now() + 5;
@@ -359,22 +373,22 @@
       dump = await dumpMock();
       check('35. executor can create a new section', res.sent === 1 && res.rejected === 0 && !!recById(mockStore(dump, 'sections'), secE.id));
 
-      /* ---------- Ключ мастера цеха ---------- */
-      W.Sync.setConfig(SYNC_URL, 'test-operator');
+      /* ---------- Ключ мастера участка (master): только новые заявки ---------- */
+      W.Sync.setConfig(SYNC_URL, 'test-master');
       res = await W.Sync.syncNow();
-      check('36. operator key accepted (role reported)', !!res && W.Sync.getStatus().phase === 'ok' && W.Sync.getStatus().role === 'operator', 'role=' + W.Sync.getStatus().role);
+      check('36. master key accepted (role reported)', !!res && W.Sync.getStatus().phase === 'ok' && W.Sync.getStatus().role === 'master', 'role=' + W.Sync.getStatus().role);
 
       var nowO = Date.now();
       var recO = {
         id: 'rec-op-1', createdAt: nowO, updatedAt: nowO, sectionId: sec.id, sectionName: sec.name,
         cabinetId: cab.id, cabinetCode: cab.code, location: cab.location,
-        type: 'request', severity: 'low', description: 'Заявка от мастера цеха', solution: '',
+        type: 'request', severity: 'low', description: 'Заявка от мастера участка', solution: '',
         photos: [], status: 'open', author: 'Мастер', fixedAt: null, comments: [], history: []
       };
       await W.DB.put('records', recO);
       res = await W.Sync.syncNow();
       dump = await dumpMock();
-      check('37. operator can create a request', res.sent === 1 && res.rejected === 0 && !!recById(mockStore(dump, 'records'), recO.id));
+      check('37. master can create a request', res.sent === 1 && res.rejected === 0 && !!recById(mockStore(dump, 'records'), recO.id));
 
       var opLoc = recById(await W.DB.getAll('records'), recO.id);
       opLoc.status = 'fixed';
@@ -385,7 +399,7 @@
       dump = await dumpMock();
       var mO = recById(mockStore(dump, 'records'), recO.id);
       var opLoc2 = recById(await W.DB.getAll('records'), recO.id);
-      check('38. operator cannot change status/solution (rejected & restored)',
+      check('38. master cannot change status/solution (rejected & restored)',
         res.rejected === 1 && mO.status === 'open' && mO.solution === '' && opLoc2.status === 'open',
         'local=' + (opLoc2 && opLoc2.status));
 
@@ -394,34 +408,88 @@
       res = await W.Sync.syncNow();
       dump = await dumpMock();
       mO = recById(mockStore(dump, 'records'), recO.id);
-      check('39. operator delete rejected', res.rejected === 1 && !!mO && !mO.deleted);
+      check('39. master delete rejected', res.rejected === 1 && !!mO && !mO.deleted);
+
+      /* ---------- Ключ начальника цеха (chief): правка записей/справочников, но НЕ удаление ---------- */
+      W.Sync.setConfig(SYNC_URL, 'test-chief');
+      res = await W.Sync.syncNow();
+      check('39b. chief key accepted (role reported)', !!res && W.Sync.getStatus().phase === 'ok' && W.Sync.getStatus().role === 'chief', 'role=' + W.Sync.getStatus().role);
+
+      var recCh = recById(await W.DB.getAll('records'), recO.id);
+      recCh.description = 'Описание исправлено начальником цеха';
+      recCh.type = 'accident';
+      recCh.severity = 'high';
+      recCh.updatedAt = Date.now() + 6000;
+      await W.DB.put('records', recCh);
+      res = await W.Sync.syncNow();
+      dump = await dumpMock();
+      var mCh = recById(mockStore(dump, 'records'), recO.id);
+      check('39c. chief can edit record fields (description/type/severity)',
+        res.rejected === 0 && !!mCh && mCh.description === 'Описание исправлено начальником цеха'
+        && mCh.type === 'accident' && mCh.severity === 'high',
+        'rejected=' + res.rejected + ' type=' + (mCh && mCh.type));
+
+      await W.DB.del('records', recO.id);
+      res = await W.Sync.syncNow();
+      dump = await dumpMock();
+      mCh = recById(mockStore(dump, 'records'), recO.id);
+      var chLocal = recById(await W.DB.getAll('records'), recO.id);
+      check('39d. chief cannot delete a record (rejected & restored)',
+        res.rejected === 1 && !!mCh && !mCh.deleted && !!chLocal, 'rejected=' + res.rejected);
+
+      var secCh = recById(await W.DB.getAll('sections'), sec.id);
+      secCh.responsible = 'Начальник цеха';
+      secCh.updatedAt = Date.now() + 6100;
+      await W.DB.put('sections', secCh);
+      res = await W.Sync.syncNow();
+      dump = await dumpMock();
+      check('39e. chief can edit a section',
+        res.rejected === 0 && recById(mockStore(dump, 'sections'), sec.id).responsible === 'Начальник цеха',
+        'rejected=' + res.rejected);
+
+      var cabCh = recById(await W.DB.getAll('cabinets'), cab.id);
+      cabCh.note = 'Проверен начальником';
+      cabCh.updatedAt = Date.now() + 6200;
+      await W.DB.put('cabinets', cabCh);
+      res = await W.Sync.syncNow();
+      dump = await dumpMock();
+      check('39f. chief can edit a cabinet',
+        res.rejected === 0 && recById(mockStore(dump, 'cabinets'), cab.id).note === 'Проверен начальником',
+        'rejected=' + res.rejected);
+
+      await W.DB.del('cabinets', cab.id);
+      res = await W.Sync.syncNow();
+      dump = await dumpMock();
+      var mCabCh = recById(mockStore(dump, 'cabinets'), cab.id);
+      check('39g. chief cannot delete a cabinet (rejected & restored)',
+        res.rejected === 1 && !!mCabCh && !mCabCh.deleted, 'rejected=' + res.rejected);
 
       W.Sync.setConfig(SYNC_URL, CODE);
       res = await W.Sync.syncNow();
       check('40. back to admin key', !!res && W.Sync.getStatus().role === 'admin' && W.Sync.getStatus().phase === 'ok');
 
-      /* ---------- Роль берётся из ключа: устройство с ключом мастера цеха ---------- */
-      W.Sync.setConfig(SYNC_URL, 'test-operator');
+      /* ---------- Роль берётся из ключа: устройство с ключом мастера участка ---------- */
+      W.Sync.setConfig(SYNC_URL, 'test-master');
       W.__reloadMark = 1;
       W.location.reload();
       await sleep(300);
       await waitFor(function () {
         return fr.contentWindow && !fr.contentWindow.__reloadMark
           && fr.contentDocument && fr.contentDocument.getElementById('journal-list');
-      }, 15000, 'app reload operator');
+      }, 15000, 'app reload master');
       W = fr.contentWindow; D = fr.contentDocument;
       W.confirm = function () { return true; };
-      await waitFor(function () { return W.Sync.getStatus().role === 'operator'; }, 8000, 'role from operator key');
+      await waitFor(function () { return W.Sync.getStatus().role === 'master'; }, 8000, 'role from master key');
       await sleep(250);
       W.location.hash = '#/summary';
-      await waitFor(function () { return D.getElementById('sync-card'); }, 5000, 'summary operator');
+      await waitFor(function () { return D.getElementById('sync-card'); }, 5000, 'summary master');
       await sleep(150);
-      check('41. operator key: sync card without admin inputs',
+      check('41. master key: sync card without admin inputs',
         !D.getElementById('sync-url') && !D.getElementById('btn-sync-save')
         && !!D.getElementById('btn-sync-now') && D.getElementById('btn-sync-now').disabled === false,
         'role=' + W.Sync.getStatus().role);
-      check('42. operator: header indicator visible', D.getElementById('sync-indicator').style.display !== 'none');
-      check('42b. operator: no «Люди» tab, role button not admin', D.getElementById('nav-users').style.display === 'none'
+      check('42. master: header indicator visible', D.getElementById('sync-indicator').style.display !== 'none');
+      check('42b. master: no «Люди» tab, role button not admin', D.getElementById('nav-users').style.display === 'none'
         && !D.getElementById('role-toggle').classList.contains('role-admin'));
       check('42c. sync status exposes clock skew', typeof W.Sync.getStatus().skew === 'number', 'skew=' + W.Sync.getStatus().skew);
 

@@ -197,6 +197,23 @@
     await removeRaw(store, id);
   }
 
+  /* Полная очистка хранилища (первая синхронизация с непустой таблицей: таблица — источник правды) */
+  async function clearStore(store) {
+    if (useIdb) {
+      try {
+        const db = await openIdb();
+        if (db) {
+          await idbRequest('readwrite', store, (os) => os.clear());
+          return;
+        }
+      } catch (e) {
+        console.warn('[DB] clear:', e);
+        useIdb = false;
+      }
+    }
+    lsWrite(store, []);
+  }
+
   /* Разовая миграция: старым объектам без updatedAt проставляем время
      (createdAt, если есть), чтобы синхронизация могла их сравнивать */
   async function migrate() {
@@ -302,7 +319,7 @@
 
 
   global.DB = {
-    getAll, getAllRaw, put, putRaw, del, delRaw,
+    getAll, getAllRaw, put, putRaw, del, delRaw, clearStore,
     getDirty, clearDirty, clearDirtyAll, migrate,
     seedIfEmpty, uid, isIdb: () => useIdb
   };

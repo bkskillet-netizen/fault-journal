@@ -13,14 +13,24 @@
   const LS_PIN = 'fj_pin_hash';
   const LS_PROFILE = 'fj_profile';
 
-  /* ---------- Роли ---------- */
-  const ROLE_LABEL = { operator: 'Мастер цеха', executor: 'Исполнитель', admin: 'Администратор' };
-  const ROLE_ICON = { operator: 'clipboard', executor: 'wrench', admin: 'shield' };
-  const ROLE_DESC = {
-    operator: 'Создаю заявки о неисправностях, смотрю журнал',
-    executor: 'Устраняю неисправности, отмечаю, что сделано',
-    admin: 'Полный доступ: правка, удаление, справочники'
+  /* ---------- Роли ----------
+     Сотрудники (по старшинству): chief (Начальник цеха) > master (Мастер участка) > executor (Исполнитель).
+     admin — один владелец, входит по логину и паролю. operator — старый код роли master (только
+     для режима без синхронизации и старых данных). */
+  const ROLE_LABEL = {
+    chief: 'Начальник цеха', master: 'Мастер участка', executor: 'Исполнитель',
+    operator: 'Мастер цеха', admin: 'Администратор'
   };
+  const ROLE_ICON = { chief: 'users', master: 'clipboard', executor: 'wrench', operator: 'clipboard', admin: 'shield' };
+  const ROLE_DESC = {
+    chief: 'Создаю заявки, правлю записи и справочники, смотрю сводку',
+    master: 'Создаю заявки о неисправностях, смотрю журнал',
+    executor: 'Устраняю неисправности, отмечаю, что сделано',
+    operator: 'Создаю заявки о неисправностях, смотрю журнал',
+    admin: 'Полный доступ: удаление, люди, синхронизация'
+  };
+  const STAFF_ROLES = ['chief', 'master', 'executor'];
+  function roleLabel(r) { return ROLE_LABEL[r] || r || '—'; }
 
   /* ---------- Состояние ---------- */
   const state = { sections: [], cabinets: [], records: [] };
@@ -32,8 +42,9 @@
     sections: { addOpen: false, editId: null },
     role: null,
     pendingInvite: null,
-    qc: null,
     newUser: null,
+    nuRole: '',
+    recEdit: {},
     users: { loading: false, error: '', users: null, keys: null }
   };
 
@@ -119,7 +130,7 @@
   function getStoredRole() {
     try {
       const r = localStorage.getItem(LS_ROLE);
-      return (r === 'operator' || r === 'executor' || r === 'admin') ? r : null;
+      return (r === 'operator' || r === 'executor' || r === 'admin' || r === 'chief' || r === 'master') ? r : null;
     } catch (e) {
       return null;
     }
@@ -148,7 +159,7 @@
 
   /* Имена ключей, созданных setup() по умолчанию — это не имя человека:
      профиль из такого ключа не подставляем (пока сотрудник сам не укажет имя) */
-  const DEFAULT_KEY_NAMES = ['Администратор', 'Исполнитель', 'Мастер цеха'];
+  const DEFAULT_KEY_NAMES = ['Администратор', 'Исполнитель', 'Мастер цеха', 'Начальник цеха', 'Мастер участка'];
   let skewWarned = false;
 
   /* Аккаунт = личный ключ в _keys: если локальный профиль пуст, а сервер вернул
@@ -171,8 +182,19 @@
     if (ui.add && p.name && !ui.add.author) ui.add.author = p.name;
   }
 
+  /* Права ролей (дублируются проверкой на сервере — canApply в Code.gs):
+     admin — всё, включая удаление записей/шкафов/участков и раздел «Люди»;
+     chief (Начальник цеха) — правка любых записей, справочников, экспорт CSV; удалять нельзя;
+     master (Мастер участка) — только новые заявки, дальше чтение;
+     executor (Исполнитель) — новые записи + «Что сделано», статус, комментарии. */
   function isAdmin() { return ui.role === 'admin'; }
-  function canResolve() { return ui.role === 'executor' || ui.role === 'admin'; }
+  function isChief() { return ui.role === 'chief'; }
+  function canResolve() { return ui.role === 'executor' || ui.role === 'chief' || ui.role === 'admin'; }
+  function canEditRecords() { return ui.role === 'chief' || ui.role === 'admin'; }
+  function canDeleteRecords() { return ui.role === 'admin'; }
+  function canManageRefs() { return ui.role === 'chief' || ui.role === 'admin'; }
+  function canDeleteRefs() { return ui.role === 'admin'; }
+  function canExportCsv() { return ui.role === 'chief' || ui.role === 'admin'; }
 
   function updateRoleButton() {
     const r = ui.role || 'operator';
@@ -378,8 +400,8 @@
     };
   }
 
-  /* Экран «Подключение к журналу»: URL + ключ доступа → пробная синхронизация →
-     роль определяется ключом. required=true — первый запуск (без отмены). */
+  /* Экран «Подключение к журналу»: две вкладки — «Сотрудник» (код входа) и
+     «Администратор» (логин и пароль). required=true — первый запуск (без отмены). */
   function openConnectSheet(required, invite) {
     const inv = invite || {};
     const cfg = (window.Sync && Sync.getConfig) ? Sync.getConfig() : { url: '', code: '' };
@@ -387,38 +409,75 @@
     const urlVal = String(inv.url || cfg.url || '');
     let urlShort = urlVal;
     try { urlShort = new URL(urlVal).host; } catch (e) { /* ignore */ }
-    const urlField = `<label class="field"><span>Адрес веб-приложения (URL)</span>
-          <input id="cn-url" type="text" inputmode="url" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="https://script.google.com/macros/s/…/exec" value="${esc(urlVal)}">
+    const urlField = (id) => `<label class="field"><span>Адрес веб-приложения (URL)</span>
+          <input id="${id}" type="text" inputmode="url" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="https://script.google.com/macros/s/…/exec" value="${esc(urlVal)}">
         </label>`;
     const sheet = openConnOverlay(`
       <div class="sheet-title">${ic('cloud', 'ic-sm')}Подключение к журналу</div>
-      <div class="sheet-sub">Введите свой код входа — личный ключ сотрудника (лист _keys таблицы). Роль, имя и участок определятся по ключу автоматически.</div>
-      <div class="form-grid">
-        <label class="field"><span>Код входа (личный ключ)</span>
-          <input id="cn-key" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Ключ с листа _keys таблицы" value="${esc(inv.key || cfg.code || '')}">
-        </label>
-        ${urlVal
-          ? `<details class="cn-details"><summary>Сервер: ${esc(urlShort)} (изменить)</summary>${urlField}</details>`
-          : urlField}
+      <div class="segmented cn-tabs" id="cn-tabs">
+        <button type="button" class="seg-btn on" data-cn-tab="staff">Сотрудник</button>
+        <button type="button" class="seg-btn" data-cn-tab="admin">Администратор</button>
       </div>
-      ${(inv.name || inv.section) ? `<div class="hint" id="cn-invite-info">Приглашение: ${esc(inv.name || '—')}${inv.section ? ' · участок: ' + esc(inv.section) : ''}</div>` : ''}
-      <details class="cn-details">
-        <summary>Вставить ссылку-приглашение</summary>
-        <label class="field"><span>Ссылка-приглашение (из QR или сообщения)</span>
-          <textarea id="cn-invite" class="cn-invite" rows="2" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="https://…/#/join?u=…&amp;k=…&amp;n=…&amp;s=…"></textarea>
-        </label>
-        <button type="button" class="btn" id="cn-invite-apply">${ic('check')}Заполнить по ссылке</button>
-      </details>
-      <div class="sheet-error" id="cn-error"></div>
-      <div class="sheet-actions${required ? ' single' : ''}">
-        ${required ? '' : '<button type="button" class="btn" id="cn-cancel">Отмена</button>'}
-        <button type="button" class="btn btn-primary" id="cn-ok">${ic('cloud')}Подключиться</button>
+      <div id="cn-pane-staff">
+        <div class="sheet-sub">Введите код входа — личный ключ от администратора. Роль, имя и участок определятся автоматически.</div>
+        <div class="form-grid">
+          <label class="field"><span>Код входа</span>
+            <input id="cn-key" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Например: 3f9c1a7b2d4e6f80" value="${esc(inv.key || cfg.code || '')}">
+          </label>
+          ${urlVal
+            ? `<details class="cn-details"><summary>Сервер: ${esc(urlShort)} (изменить)</summary>${urlField('cn-url')}</details>`
+            : urlField('cn-url')}
+        </div>
+        ${(inv.name || inv.section) ? `<div class="hint" id="cn-invite-info">Приглашение: ${esc(inv.name || '—')}${inv.section ? ' · участок: ' + esc(inv.section) : ''}</div>` : ''}
+        <details class="cn-details">
+          <summary>Вставить ссылку-приглашение</summary>
+          <label class="field"><span>Ссылка-приглашение (из QR или сообщения)</span>
+            <textarea id="cn-invite" class="cn-invite" rows="2" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="https://…/#/join?u=…&amp;k=…&amp;n=…&amp;s=…"></textarea>
+          </label>
+          <button type="button" class="btn" id="cn-invite-apply">${ic('check')}Заполнить по ссылке</button>
+        </details>
+        <div class="hint" id="cn-local-note"></div>
+        <div class="sheet-error" id="cn-error"></div>
+        <div class="sheet-actions${required ? ' single' : ''}">
+          ${required ? '' : '<button type="button" class="btn" id="cn-cancel">Отмена</button>'}
+          <button type="button" class="btn btn-primary" id="cn-ok">${ic('cloud')}Подключиться</button>
+        </div>
+        <button type="button" class="btn btn-ghost btn-block" id="cn-local">Работать без синхронизации</button>
+        <div class="hint">Без синхронизации данные хранятся только на этом устройстве.</div>
       </div>
-      <button type="button" class="btn btn-ghost btn-block" id="cn-local">Работать без синхронизации</button>
-      <div class="hint">Без синхронизации данные хранятся только на этом устройстве; роль и PIN задаются вручную.</div>
+      <div id="cn-pane-admin" hidden>
+        <div class="sheet-sub">Вход администратора: логин и пароль, заданные в приложении или функцией setAdminCredentials в Apps Script.</div>
+        <div class="form-grid">
+          <label class="field"><span>Логин</span>
+            <input id="cn-login" type="text" autocomplete="username" autocapitalize="off" spellcheck="false" placeholder="admin">
+          </label>
+          <label class="field"><span>Пароль</span>
+            <input id="cn-pass" type="password" autocomplete="current-password" placeholder="Не короче 6 символов">
+          </label>
+          ${urlVal
+            ? `<details class="cn-details"><summary>Сервер: ${esc(urlShort)} (изменить)</summary>${urlField('cn-url2')}</details>`
+            : urlField('cn-url2')}
+        </div>
+        <div class="sheet-error" id="cn-admin-error"></div>
+        <div class="sheet-actions${required ? ' single' : ''}">
+          ${required ? '' : '<button type="button" class="btn" id="cn-admin-cancel">Отмена</button>'}
+          <button type="button" class="btn btn-primary" id="cn-admin-ok">${ic('shield')}Войти как администратор</button>
+        </div>
+        <div class="hint">Забыли пароль — выполните setAdminCredentials в Apps Script или введите админ-ключ из _meta!B2 на вкладке «Сотрудник».</div>
+      </div>
     `);
+    const staffPane = sheet.querySelector('#cn-pane-staff');
+    const adminPane = sheet.querySelector('#cn-pane-admin');
+    sheet.querySelectorAll('[data-cn-tab]').forEach((b) => b.addEventListener('click', () => {
+      const tab = b.getAttribute('data-cn-tab');
+      sheet.querySelectorAll('[data-cn-tab]').forEach((x) => x.classList.toggle('on', x === b));
+      staffPane.hidden = tab !== 'staff';
+      adminPane.hidden = tab !== 'admin';
+    }));
     const err = sheet.querySelector('#cn-error');
     const setErr = (m) => { if (err) err.textContent = m || ''; };
+    const admErr = sheet.querySelector('#cn-admin-error');
+    const setAdmErr = (m) => { if (admErr) admErr.textContent = m || ''; };
 
     const invApply = sheet.querySelector('#cn-invite-apply');
     if (invApply) invApply.addEventListener('click', () => {
@@ -433,6 +492,8 @@
 
     const cancel = sheet.querySelector('#cn-cancel');
     if (cancel) cancel.addEventListener('click', closeConnOverlay);
+    const cancel2 = sheet.querySelector('#cn-admin-cancel');
+    if (cancel2) cancel2.addEventListener('click', closeConnOverlay);
 
     const localBtn = sheet.querySelector('#cn-local');
     if (localBtn) localBtn.addEventListener('click', () => {
@@ -476,7 +537,53 @@
       }
     });
 
-    const firstInput = sheet.querySelector(inv.key ? '#cn-ok' : (inv.url ? '#cn-key' : '#cn-url'));
+    /* Вкладка «Администратор»: логин и пароль → сервер выдаёт админ-ключ */
+    const adminOk = sheet.querySelector('#cn-admin-ok');
+    if (adminOk) adminOk.addEventListener('click', async () => {
+      const url = (sheet.querySelector('#cn-url2').value || '').trim();
+      const login = (sheet.querySelector('#cn-login').value || '').trim();
+      const pass = sheet.querySelector('#cn-pass').value || '';
+      if (!url || !login || !pass) { setAdmErr('Укажите адрес, логин и пароль'); return; }
+      if (!/^https?:\/\//i.test(url)) { setAdmErr('Адрес должен начинаться с https://'); return; }
+      setAdmErr('');
+      const prev = Sync.getConfig();
+      const prevHtml = adminOk.innerHTML;
+      adminOk.disabled = true;
+      adminOk.innerHTML = 'Вход…';
+      try {
+        Sync.setConfig(url, '');
+        const resp = await Sync.adminLogin(login, pass);
+        Sync.setConfig(url, resp.key);
+        await Sync.syncNow();
+        adminOk.disabled = false;
+        adminOk.innerHTML = prevHtml;
+        closeConnOverlay();
+        ui.pendingInvite = null;
+        const prof = getProfile();
+        if (!prof.name || !prof.sectionName) openProfileSheet({ first: true });
+      } catch (e2) {
+        adminOk.disabled = false;
+        adminOk.innerHTML = prevHtml;
+        if (prev.url || prev.code) Sync.setConfig(prev.url, prev.code);
+        else if (Sync.clearConfig) Sync.clearConfig();
+        setAdmErr('Не удалось войти: ' + ((e2 && e2.message) ? e2.message : 'ошибка'));
+      }
+    });
+
+    /* предупреждение, если на устройстве уже есть локальные данные */
+    (async () => {
+      try {
+        const [s, c, r] = await Promise.all([DB.getAllRaw('sections'), DB.getAllRaw('cabinets'), DB.getAllRaw('records')]);
+        const alive = (x) => x && !x.demo && !x.deleted;
+        const n = s.filter(alive).length + c.filter(alive).length + r.filter(alive).length;
+        const note = sheet.querySelector('#cn-local-note');
+        if (note && n > 0) {
+          note.textContent = 'На устройстве уже есть данные (' + n + '). Если в таблице есть записи — они заменят данные здесь.';
+        }
+      } catch (e) { /* ignore */ }
+    })();
+
+    const firstInput = sheet.querySelector(inv.key ? '#cn-ok' : (inv.url ? '#cn-key' : '#cn-login'));
     if (firstInput && firstInput.focus && !required) setTimeout(() => { try { firstInput.focus(); } catch (e) { /* ignore */ } }, 60);
   }
 
@@ -495,7 +602,7 @@
       + ((curSec && !hasSec) ? `<option value="${esc(curSec)}" selected>${esc(curSec)}</option>` : '');
     const sheet = openConnOverlay(`
       <div class="sheet-title">${ic('user', 'ic-sm')}${opts.first ? 'Ваши данные' : 'Имя и участок'}</div>
-      <div class="sheet-sub">Имя подставляется в новые записи и комментарии, участок — по умолчанию в форме записи. Администратор видит их в разделе «Пользователи».</div>
+      <div class="sheet-sub">Имя подставляется в новые записи и комментарии, участок — по умолчанию в форме записи.</div>
       <div class="form-grid">
         <label class="field"><span>Имя (ФИО или ник)</span>
           <input id="pf-name" type="text" autocomplete="name" placeholder="Например: Иванов И.И." value="${esc(curName)}">
@@ -547,24 +654,29 @@
     }));
   }
 
-  /* Карточка аккаунта (кнопка роли в шапке в режиме ключа): информация, без смены роли */
+  /* Карточка аккаунта (кнопка роли в шапке в режиме синхронизации): информация, без смены роли */
   function openAccountSheet() {
     const st = (window.Sync && Sync.getStatus) ? Sync.getStatus() : {};
     const cfg = (window.Sync && Sync.getConfig) ? Sync.getConfig() : { url: '', code: '' };
     const prof = getProfile();
     const role = ui.role || st.role || '';
+    const adm = role === 'admin';
     const sheet = openConnOverlay(`
       <div class="sheet-title">${ic(ROLE_ICON[role] || 'user', 'ic-sm')}${esc(ROLE_LABEL[role] || 'Профиль')}</div>
-      <div class="sheet-sub">Роль на устройстве определяется ключом доступа. Чтобы сменить роль, администратор меняет её в разделе «Пользователи» — устройство получит новый личный ключ при следующей синхронизации.</div>
+      <div class="sheet-sub">${adm
+        ? 'Администратор один: входит с любого устройства по логину и паролю.'
+        : 'Роль определяется кодом входа. Сменить её может администратор в разделе «Люди».'}</div>
       <div class="card acc-card">
         <div class="hint">${esc(prof.name || 'Имя не указано')}${prof.sectionName ? ' · ' + esc(prof.sectionName) : ''}</div>
         <div class="hint">${cfg.url ? 'Подключено: ' + esc(cfg.url) : 'Синхронизация не настроена'}</div>
       </div>
+      ${adm ? `
+      <button type="button" class="btn btn-block" id="acc-creds">${ic('lock')}Логин и пароль администратора</button>` : `
       <div class="card acc-card">
-        <div class="hint">Мой код входа (личный ключ) — сохраните его: по нему можно войти с нового телефона или после переустановки:</div>
+        <div class="hint">Мой код входа — по нему можно войти с нового телефона или после переустановки:</div>
         <div class="key-row"><span class="key-val" id="acc-code">${esc(cfg.code || '—')}</span></div>
         <button type="button" class="btn" id="acc-copy">${ic('clipboard')}Скопировать код входа</button>
-      </div>
+      </div>`}
       <button type="button" class="btn btn-block" id="acc-profile">${ic('user')}Имя и участок</button>
       <button type="button" class="btn btn-block" id="acc-key">${ic('cloud')}Изменить ключ / адрес</button>
       <button type="button" class="btn btn-ghost btn-block" id="acc-cancel">Закрыть</button>
@@ -573,7 +685,51 @@
     sheet.querySelector('#acc-key').addEventListener('click', () => { closeConnOverlay(); openConnectSheet(false); });
     const accCopy = sheet.querySelector('#acc-copy');
     if (accCopy) accCopy.addEventListener('click', () => copyText(cfg.code, 'Код входа скопирован'));
+    const credsBtn = sheet.querySelector('#acc-creds');
+    if (credsBtn) credsBtn.addEventListener('click', () => { closeConnOverlay(); openAdminCredsSheet(); });
     sheet.querySelector('#acc-cancel').addEventListener('click', closeConnOverlay);
+  }
+
+  /* Логин и пароль администратора: вход с любого устройства по ним (сервер сверяет хеш) */
+  function openAdminCredsSheet() {
+    const sheet = openConnOverlay(`
+      <div class="sheet-title">${ic('lock', 'ic-sm')}Логин и пароль администратора</div>
+      <div class="sheet-sub">По ним администратор входит с любого устройства. В таблице пароль хранится только как хеш.</div>
+      <div class="form-grid">
+        <label class="field"><span>Логин</span>
+          <input id="ac-login" type="text" autocomplete="username" autocapitalize="off" spellcheck="false" placeholder="admin">
+        </label>
+        <label class="field"><span>Новый пароль</span>
+          <input id="ac-pass" type="password" autocomplete="new-password" placeholder="Не короче 6 символов">
+        </label>
+        <label class="field"><span>Повторите пароль</span>
+          <input id="ac-pass2" type="password" autocomplete="new-password">
+        </label>
+      </div>
+      <div class="sheet-error" id="ac-error"></div>
+      <div class="sheet-actions">
+        <button type="button" class="btn" id="ac-cancel">Отмена</button>
+        <button type="button" class="btn btn-primary" id="ac-ok">${ic('save')}Сохранить</button>
+      </div>
+    `);
+    const err = sheet.querySelector('#ac-error');
+    sheet.querySelector('#ac-cancel').addEventListener('click', closeConnOverlay);
+    sheet.querySelector('#ac-ok').addEventListener('click', async () => {
+      const login = (sheet.querySelector('#ac-login').value || '').trim();
+      const p1 = sheet.querySelector('#ac-pass').value || '';
+      const p2 = sheet.querySelector('#ac-pass2').value || '';
+      if (!login) { err.textContent = 'Укажите логин'; return; }
+      if (p1.length < 6) { err.textContent = 'Пароль — не короче 6 символов'; return; }
+      if (p1 !== p2) { err.textContent = 'Пароли не совпадают'; return; }
+      err.textContent = '';
+      try {
+        await Sync.adminSetCredentials(login, p1);
+        closeConnOverlay();
+        toast('Логин и пароль администратора сохранены');
+      } catch (e) {
+        err.textContent = 'Не удалось: ' + ((e && e.message) ? e.message : 'ошибка');
+      }
+    });
   }
 
   /* ---------- Бейджи и карточка записи ---------- */
@@ -887,10 +1043,11 @@
   }
 
   function buildAddFormHtml(a, secOptions, cabOptions, speechOK, photoThumbs) {
-    const role = ui.role || 'operator';
-    const admin = role === 'admin';
-    const withSolution = role === 'executor' || admin;
-    const descRequired = !admin;
+    const role = ui.role || 'master';
+    const canType = canEditRecords();                 /* тип и критичность: начальник цеха и админ */
+    const withSolution = canResolve();                /* «Что сделано»: исполнитель, начальник цеха, админ */
+    const descRequired = !isAdmin();
+    const submitRequest = (role === 'master' || role === 'operator');
     const isNewCab = a.cabinetId === '__new';
     const hasCab = !!a.cabinetId && !isNewCab;
     const locationBlock = isNewCab
@@ -934,7 +1091,7 @@
         </div>
 
         <div class="card form-grid">
-          ${admin ? `
+          ${canType ? `
           <div class="field">
             <span>Тип</span>
             <div class="segmented">
@@ -977,7 +1134,7 @@
           </label>
         </div>
 
-        <button type="submit" class="btn btn-primary btn-block btn-lg" id="a-save">${role === 'operator' ? ic('send') + 'Отправить заявку' : ic('check') + 'Создать запись'}</button>
+        <button type="submit" class="btn btn-primary btn-block btn-lg" id="a-save">${submitRequest ? ic('send') + 'Отправить заявку' : ic('check') + 'Создать запись'}</button>
       </form>`;
   }
 
@@ -1113,7 +1270,7 @@
   async function saveAddForm() {
     const a = ui.add;
     if (!a) return;
-    const role = ui.role || 'operator';
+    const role = ui.role || 'master';
     if (role !== 'admin' && !a.description.trim()) {
       toast('Опишите неисправность — что случилось');
       focusField('a-desc');
@@ -1161,7 +1318,7 @@
       }
 
       const now = Date.now();
-      const solution = role === 'operator' ? '' : (a.solution || '').trim();
+      const solution = canResolve() ? (a.solution || '').trim() : '';
       const autoFixed = !!solution;
       const rec = {
         id: uid(),
@@ -1172,8 +1329,8 @@
         cabinetId: cabinet.id,
         cabinetCode: cabinet.code,
         location: loc,
-        type: role === 'admin' ? a.type : 'fault',
-        severity: role === 'admin' ? a.severity : 'medium',
+        type: canEditRecords() ? a.type : 'fault',
+        severity: canEditRecords() ? a.severity : 'medium',
         description: a.description.trim(),
         solution: solution,
         photos: a.photos.slice(),
@@ -1190,15 +1347,16 @@
       if (a.author.trim()) {
         try { localStorage.setItem(LS_AUTHOR, a.author.trim()); } catch (e) { /* ignore */ }
       }
+      if (rec.status === 'open') markOpenSeen(rec.id);
       ui.add = null;
-      toast(role === 'operator' ? 'Заявка отправлена' : 'Запись сохранена');
+      toast((role === 'master' || role === 'operator') ? 'Заявка отправлена' : 'Запись сохранена');
       window.location.hash = '#/record/' + rec.id;
     } catch (err) {
       console.error(err);
       toast('Ошибка сохранения: ' + err.message);
       if (btn) {
         btn.disabled = false;
-        btn.innerHTML = role === 'operator' ? ic('send') + 'Отправить заявку' : ic('check') + 'Создать запись';
+        btn.innerHTML = (role === 'master' || role === 'operator') ? ic('send') + 'Отправить заявку' : ic('check') + 'Создать запись';
       }
     }
   }
@@ -1245,6 +1403,9 @@
     const historyHtml = (r.history || []).map((h) =>
       `<div class="history-item"><span>${fmtDateTime(h.at)}</span><span>${esc(h.text)}</span></div>`).join('');
 
+    /* Правка полей записи (начальник цеха и администратор) */
+    const recEditing = canEditRecords() && !!ui.recEdit[r.id];
+
     app.innerHTML = `
       <section class="screen">
         <a class="back-link" href="#/journal">${ic('arrow-left', 'ic-sm')}Журнал</a>
@@ -1266,7 +1427,36 @@
           <div class="section-title">Неисправность — что случилось</div>
           <div class="desc-block">${r.description ? esc(r.description) : '<span class="muted">Без описания</span>'}</div>
           ${photosHtml}
+          ${canEditRecords() ? `<button type="button" class="btn btn-sm" id="rec-edit-toggle">${ic('pencil')}Изменить запись</button>` : ''}
         </div>
+
+        ${recEditing ? `
+        <form class="card form-grid" id="rec-edit-form">
+          <div class="section-title">Редактирование записи</div>
+          <div class="field">
+            <span>Тип</span>
+            <div class="segmented">
+              <button type="button" class="seg-btn${r.type === 'accident' ? ' on' : ''}" data-er-type="accident">Авария</button>
+              <button type="button" class="seg-btn${r.type === 'fault' ? ' on' : ''}" data-er-type="fault">Неисправность</button>
+              <button type="button" class="seg-btn${r.type === 'request' ? ' on' : ''}" data-er-type="request">Заявка</button>
+            </div>
+          </div>
+          <div class="field">
+            <span>Критичность</span>
+            <div class="segmented">
+              <button type="button" class="seg-btn${r.severity === 'high' ? ' on' : ''}" data-er-sev="high">Высокая</button>
+              <button type="button" class="seg-btn${r.severity === 'medium' ? ' on' : ''}" data-er-sev="medium">Средняя</button>
+              <button type="button" class="seg-btn${r.severity === 'low' ? ' on' : ''}" data-er-sev="low">Низкая</button>
+            </div>
+          </div>
+          <label class="field"><span>Описание</span>
+            <textarea id="rec-edit-desc">${esc(r.description || '')}</textarea>
+          </label>
+          <div class="row-2">
+            <button type="submit" class="btn btn-primary">${ic('save')}Сохранить</button>
+            <button type="button" class="btn" id="rec-edit-cancel">Отмена</button>
+          </div>
+        </form>` : ''}
 
         <div class="card form-grid">
           <div class="section-title">${ic('wrench', 'ic-sm')}Что сделано, чтобы заработало</div>
@@ -1293,7 +1483,7 @@
           ${historyHtml || '<div class="hint">—</div>'}
         </div>
 
-        ${isAdmin() ? `<button type="button" class="btn btn-danger btn-block" id="rec-delete">${ic('trash')}Удалить запись</button>` : ''}
+        ${canDeleteRecords() ? `<button type="button" class="btn btn-danger btn-block" id="rec-delete">${ic('trash')}Удалить запись</button>` : ''}
       </section>`;
 
     app.querySelectorAll('[data-rec-status]').forEach((b) => b.addEventListener('click', () => {
@@ -1326,11 +1516,50 @@
     const delBtn = document.getElementById('rec-delete');
     if (delBtn) {
       delBtn.addEventListener('click', async () => {
+        if (!canDeleteRecords()) return;
         if (!confirm('Удалить запись безвозвратно?')) return;
         await DB.del('records', r.id);
         state.records = state.records.filter((x) => x.id !== r.id);
         toast('Запись удалена');
         window.location.hash = '#/journal';
+      });
+    }
+
+    const editToggle = document.getElementById('rec-edit-toggle');
+    if (editToggle) editToggle.addEventListener('click', () => {
+      ui.recEdit[r.id] = !ui.recEdit[r.id];
+      renderRecord(r.id);
+    });
+
+    const editForm = document.getElementById('rec-edit-form');
+    if (editForm) {
+      let eType = r.type || 'fault';
+      let eSev = r.severity || 'medium';
+      editForm.querySelectorAll('[data-er-type]').forEach((b) => b.addEventListener('click', () => {
+        eType = b.getAttribute('data-er-type');
+        editForm.querySelectorAll('[data-er-type]').forEach((x) => x.classList.toggle('on', x === b));
+      }));
+      editForm.querySelectorAll('[data-er-sev]').forEach((b) => b.addEventListener('click', () => {
+        eSev = b.getAttribute('data-er-sev');
+        editForm.querySelectorAll('[data-er-sev]').forEach((x) => x.classList.toggle('on', x === b));
+      }));
+      const ec = document.getElementById('rec-edit-cancel');
+      if (ec) ec.addEventListener('click', () => { ui.recEdit[r.id] = false; renderRecord(r.id); });
+      editForm.addEventListener('submit', async (ev) => {
+        ev.preventDefault();
+        if (!canEditRecords()) return;
+        const desc = (document.getElementById('rec-edit-desc').value || '').trim();
+        if (!desc && !isAdmin()) { toast('Опишите неисправность'); return; }
+        r.type = eType;
+        r.severity = eSev;
+        r.description = desc;
+        r.updatedAt = Date.now();
+        r.history = r.history || [];
+        r.history.push({ at: Date.now(), text: 'Изменено: описание/тип/критичность' });
+        await DB.put('records', r);
+        ui.recEdit[r.id] = false;
+        toast('Запись сохранена');
+        renderRecord(r.id);
       });
     }
 
@@ -1390,7 +1619,7 @@
   function renderCabinets() {
     setActiveNav('cabinets');
     setSub('Шкафы', String(state.cabinets.length));
-    const adm = isAdmin();
+    const adm = canManageRefs();
     const actionsHtml = adm
       ? `<div class="actions-row">
           <button type="button" class="btn btn-primary" id="cab-add-toggle">${ic('plus')}Шкаф</button>
@@ -1430,9 +1659,9 @@
     const el = document.getElementById('cab-list');
     if (!el) return;
     if (!state.cabinets.length) {
-      el.innerHTML = emptyState('box', 'Шкафов пока нет', isAdmin()
+      el.innerHTML = emptyState('box', 'Шкафов пока нет', canManageRefs()
         ? 'Нажмите «+ Шкаф», чтобы добавить первый.'
-        : 'Список шкафов появится, когда администратор их добавит.');
+        : 'Список шкафов появится, когда их добавит начальник цеха или администратор.');
       return;
     }
     const q = ui.cabinets.q.trim().toLowerCase();
@@ -1514,8 +1743,8 @@
   function renderSections() {
     setActiveNav('cabinets');
     setSub('Участки', String(state.sections.length));
-    if (!isAdmin()) {
-      app.innerHTML = `<section class="screen"><a class="back-link" href="#/cabinets">${ic('arrow-left', 'ic-sm')}Шкафы</a>${emptyState('shield', 'Только для администратора', 'Управление участками доступно в режиме администратора.')}</section>`;
+    if (!canManageRefs()) {
+      app.innerHTML = `<section class="screen"><a class="back-link" href="#/cabinets">${ic('arrow-left', 'ic-sm')}Шкафы</a>${emptyState('shield', 'Недоступно', 'Участки меняют начальник цеха и администратор.')}</section>`;
       return;
     }
     app.innerHTML = `
@@ -1604,7 +1833,7 @@
         <div class="record-loc">Шкафов: ${cabCount} · Записей журнала: ${recCount}</div>
         <div class="status-actions">
           <button type="button" class="btn btn-sm" data-sec-edit="${esc(s.id)}">${ic('pencil')}Изменить</button>
-          <button type="button" class="btn btn-sm btn-danger" data-sec-del="${esc(s.id)}">${ic('trash')}Удалить</button>
+          ${canDeleteRefs() ? `<button type="button" class="btn btn-sm btn-danger" data-sec-del="${esc(s.id)}">${ic('trash')}Удалить</button>` : ''}
         </div>
       </div>`;
     }).join('');
@@ -1655,7 +1884,7 @@
   }
 
   async function deleteSection(id) {
-    if (!isAdmin()) return;
+    if (!canDeleteRefs()) return;
     const sec = state.sections.find((s) => s.id === id);
     if (!sec) return;
     const cabs = state.cabinets.filter((c) => c.sectionId === id);
@@ -1701,7 +1930,8 @@
     const recs = state.records.filter((r) => r.cabinetId === c.id).sort((a, b) => b.createdAt - a.createdAt);
     const secOpts = state.sections.map((s) =>
       `<option value="${esc(s.id)}"${s.id === c.sectionId ? ' selected' : ''}>${esc(s.name)}</option>`).join('');
-    const editing = isAdmin() && !!ui.cabinetEdit[id];
+    const editing = canManageRefs() && !!ui.cabinetEdit[id];
+    const manageRefs = canManageRefs();
 
     app.innerHTML = `
       <section class="screen">
@@ -1721,9 +1951,9 @@
           <canvas id="qr-canvas"></canvas>
           <div class="qr-token">${esc(c.qrToken || '')}</div>
           <div class="hint qr-hint">Наведите камеру iPhone/Android на QR — откроется форма записи для этого шкафа. В приложении «По QR» код можно ввести вручную.</div>
-          <div class="${isAdmin() ? 'row-2' : ''}">
-            <button type="button" class="btn btn-sm${isAdmin() ? '' : ' btn-block'}" id="qr-print" title="Печать наклейки">${ic('printer')}Печать</button>
-            ${isAdmin() ? `<button type="button" class="btn btn-sm" id="cab-edit-toggle">${ic('pencil')}Изменить</button>` : ''}
+          <div class="${manageRefs ? 'row-2' : ''}">
+            <button type="button" class="btn btn-sm${manageRefs ? '' : ' btn-block'}" id="qr-print" title="Печать наклейки">${ic('printer')}Печать</button>
+            ${manageRefs ? `<button type="button" class="btn btn-sm" id="cab-edit-toggle">${ic('pencil')}Изменить</button>` : ''}
           </div>
         </div>
 
@@ -1742,7 +1972,7 @@
         <div class="section-title">История по шкафу <span class="muted">· ${recs.length}</span></div>
         ${recs.length ? recs.map(recordCardHtml).join('') : emptyState('clipboard', 'Записей по этому шкафу нет')}
 
-        ${isAdmin() ? `<button type="button" class="btn btn-danger btn-block" id="cab-delete">${ic('trash')}Удалить шкаф</button>` : ''}
+        ${canDeleteRefs() ? `<button type="button" class="btn btn-danger btn-block" id="cab-delete">${ic('trash')}Удалить шкаф</button>` : ''}
       </section>`;
 
     const canvas = document.getElementById('qr-canvas');
@@ -1912,7 +2142,7 @@
   }
 
   async function deleteCabinet(id) {
-    if (!isAdmin()) return;
+    if (!canDeleteRefs()) return;
     const c = state.cabinets.find((x) => x.id === id);
     if (!c) return;
     const recs = state.records.filter((r) => r.cabinetId === id);
@@ -1964,10 +2194,7 @@
   }
 
   function syncRoleLabel(role) {
-    if (role === 'admin') return 'Администратор';
-    if (role === 'executor') return 'Исполнитель';
-    if (role === 'operator') return 'Мастер цеха';
-    return '';
+    return ROLE_LABEL[role] || '';
   }
 
   function syncCardHtml() {
@@ -1988,7 +2215,7 @@
           </label>
           <button type="button" class="btn btn-primary" id="btn-sync-save">${ic('save')}Сохранить настройки</button>` : ''}
           <button type="button" class="btn" id="btn-sync-now"${st.configured ? '' : ' disabled'}>${ic('refresh')}Синхронизировать сейчас</button>
-          <div class="hint">Общая база хранится в вашей Google Таблице. Права устройства определяет его ключ: ключи ролей — на листе _keys таблицы (admin / executor / operator). Фото остаются на устройстве, где сделаны.</div>
+          <div class="hint">Общая база — в Google Таблице. Права определяет код входа. Фото остаются на устройстве.</div>
         </div>`;
   }
 
@@ -2068,12 +2295,71 @@
     return false; // sections, cabinet — формы редактирования без сохранения состояния
   }
 
+  /* ---------- Уведомление о новых открытых записях (баннер сверху) ----------
+     fj_open_seen — какие открытые записи уже видели. После синхронизации новые открытые
+     записи (созданные не на этом устройстве) показываются баннером: до 3 штук, ~12 секунд. */
+  const LS_OPEN_SEEN = 'fj_open_seen';
+  function seenOpenIds() {
+    try {
+      const raw = localStorage.getItem(LS_OPEN_SEEN);
+      if (raw === null) return null;
+      const a = JSON.parse(raw);
+      return Array.isArray(a) ? a : null;
+    } catch (e) { return null; }
+  }
+  function saveSeenOpenIds(ids) {
+    try { localStorage.setItem(LS_OPEN_SEEN, JSON.stringify(ids)); } catch (e) { /* ignore */ }
+  }
+  function currentOpenIds() {
+    return state.records.filter((r) => r.status === 'open' && !r.demo).map((r) => r.id);
+  }
+  function initOpenSeen() { saveSeenOpenIds(currentOpenIds()); }
+  function markOpenSeen(id) {
+    const a = seenOpenIds() || [];
+    if (a.indexOf(id) === -1) { a.push(id); saveSeenOpenIds(a); }
+  }
+  function showOpenAlert(r) {
+    const host = document.getElementById('alerts');
+    if (!host) return;
+    const el = document.createElement('div');
+    el.className = 'alert-banner sev-' + (r.severity || 'medium');
+    el.innerHTML = '<div class="ab-text">' + ic('zap', 'ic-sm')
+      + '<b>' + esc(TYPE_LABEL[r.type] || r.type) + '</b> · ' + esc(SEV_LABEL[r.severity] || r.severity || '')
+      + ' · ' + esc(r.sectionName || '') + ' · ' + esc(r.cabinetCode || '')
+      + (r.location ? ' — ' + esc(r.location) : '') + '</div>'
+      + '<button type="button" class="btn btn-sm ab-open">Открыть</button>'
+      + '<button type="button" class="btn btn-sm btn-ghost ab-close" aria-label="Закрыть">×</button>';
+    el.querySelector('.ab-open').addEventListener('click', () => {
+      el.remove();
+      window.location.hash = '#/record/' + r.id;
+    });
+    el.querySelector('.ab-close').addEventListener('click', () => el.remove());
+    host.appendChild(el);
+    while (host.children.length > 3) host.removeChild(host.firstChild);
+    setTimeout(() => { try { el.remove(); } catch (e) { /* ignore */ } }, 12000);
+    try { if (navigator.vibrate) navigator.vibrate(200); } catch (e) { /* ignore */ }
+  }
+  function notifyNewOpen(beforeIds) {
+    const seen = seenOpenIds();
+    if (seen === null) { initOpenSeen(); return; }
+    const fresh = state.records.filter((r) => r.status === 'open' && !r.demo
+      && beforeIds.indexOf(r.id) === -1 && seen.indexOf(r.id) === -1);
+    const merged = seen.slice();
+    state.records.forEach((r) => {
+      if (r.status === 'open' && !r.demo && merged.indexOf(r.id) === -1) merged.push(r.id);
+    });
+    saveSeenOpenIds(merged);
+    fresh.slice(0, 3).forEach(showOpenAlert);
+  }
+
   function initSync() {
     if (!window.Sync) return;
     Sync.onStatus(onSyncStatus);
     if (typeof Sync.onNotice === 'function') Sync.onNotice((text) => { if (text) toast(text); });
     Sync.onData(async () => {
+      const before = currentOpenIds();
       await reloadAll();
+      notifyNewOpen(before);
       if (!canAutoRerender()) return;
       const y = window.scrollY;
       onRoute();
@@ -2122,31 +2408,33 @@
           </div>` : '<div class="hint">Участков пока нет.</div>'}
         </div>
 
-        ${isAdmin() ? `
+        ${canExportCsv() ? `
         <div class="card form-grid">
           <div class="section-title">Данные и отчёты</div>
           <button type="button" class="btn" id="btn-csv">${ic('sheet')}Экспорт CSV (для Excel)</button>
+          ${isAdmin() ? `
           <button type="button" class="btn" id="btn-backup">${ic('save')}Резервная копия (JSON)</button>
           <button type="button" class="btn" id="btn-import">${ic('upload')}Импорт из JSON</button>
-          <input type="file" id="import-input" accept="application/json,.json" hidden>
-          <div class="hint">Данные хранятся на этом устройстве; для переноса на другой телефон используйте резервную копию или синхронизацию с Google Таблицей (ниже).</div>
+          <input type="file" id="import-input" accept="application/json,.json" hidden>` : ''}
         </div>` : ''}
 
         ${syncCardHtml()}
 
-        ${isAdmin() ? quickConnectCardHtml() : ''}
-
         <div class="card">
           <div class="section-title">Установка на телефон</div>
-          <div class="hint">Откройте страницу в браузере телефона → меню → «Установить приложение» или «На экран „Домой“». После установки приложение работает без интернета.</div>
+          <div class="hint">Браузер телефона → меню → «Установить приложение» (или «На экран „Домой“»). Работает без интернета.</div>
         </div>
       </section>`;
 
+    const csvBtn = document.getElementById('btn-csv');
+    if (csvBtn) csvBtn.addEventListener('click', exportCsv);
     if (isAdmin()) {
-      document.getElementById('btn-csv').addEventListener('click', exportCsv);
-      document.getElementById('btn-backup').addEventListener('click', exportBackup);
-      document.getElementById('btn-import').addEventListener('click', () => document.getElementById('import-input').click());
-      document.getElementById('import-input').addEventListener('change', importBackup);
+      const bkBtn = document.getElementById('btn-backup');
+      if (bkBtn) bkBtn.addEventListener('click', exportBackup);
+      const imBtn = document.getElementById('btn-import');
+      if (imBtn) imBtn.addEventListener('click', () => document.getElementById('import-input').click());
+      const imInput = document.getElementById('import-input');
+      if (imInput) imInput.addEventListener('change', importBackup);
       const syncSave = document.getElementById('btn-sync-save');
       if (syncSave) syncSave.addEventListener('click', () => {
         const url = (document.getElementById('sync-url').value || '').trim();
@@ -2156,67 +2444,9 @@
         toast('Настройки синхронизации сохранены');
         doManualSync();
       });
-      const qcBtn = document.getElementById('qc-make');
-      if (qcBtn) qcBtn.addEventListener('click', makeQuickConnect);
-      const qcCopy = document.getElementById('qc-copy');
-      if (qcCopy) qcCopy.addEventListener('click', copyInviteLink);
-      if (ui.qc && ui.qc.link) drawQrForLink(ui.qc.link);
     }
     const syncNowBtn = document.getElementById('btn-sync-now');
     if (syncNowBtn) syncNowBtn.addEventListener('click', doManualSync);
-  }
-
-  /* ---------- Быстрое подключение (администратор) ---------- */
-  function quickConnectCardHtml() {
-    if (!window.Sync) return '';
-    const cfg = Sync.getConfig();
-    if (!cfg.url) return '';
-    const qc = ui.qc || { key: '', name: profileName(), sectionId: '', link: '' };
-    const secOptions = ['<option value="">— не указан —</option>']
-      .concat(state.sections.map((s) =>
-        `<option value="${esc(s.id)}"${qc.sectionId === s.id ? ' selected' : ''}>${esc(s.name)}</option>`))
-      .join('');
-    return `
-        <div class="card form-grid" id="qc-card">
-          <div class="section-title">${ic('qr', 'ic-sm')}Быстрое подключение сотрудника</div>
-          <div class="hint">Создайте приглашение: сотрудник наводит камеру телефона на QR (или открывает ссылку) — приложение подставит адрес и ключ, останется нажать «Подключиться».</div>
-          <label class="field"><span>Ключ доступа для сотрудника</span>
-            <input id="qc-key" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Ключ с листа _keys (например, ключ роли operator)" value="${esc(qc.key)}">
-          </label>
-          <label class="field"><span>Имя сотрудника</span>
-            <input id="qc-name" type="text" autocomplete="off" placeholder="Например: Иванов И.И." value="${esc(qc.name)}">
-          </label>
-          <label class="field"><span>Участок</span>
-            <select id="qc-section">${secOptions}</select>
-          </label>
-          <button type="button" class="btn btn-primary" id="qc-make">${ic('qr')}Создать QR-приглашение</button>
-          <div id="qc-result" class="qc-result"${qc.link ? '' : ' hidden'}>
-            <canvas id="qc-qr" class="qc-qr"></canvas>
-            <div class="hint">Ссылка-приглашение (можно отправить в мессенджере):</div>
-            <div class="qc-link" id="qc-link">${esc(qc.link)}</div>
-            <button type="button" class="btn" id="qc-copy">${ic('clipboard')}Скопировать ссылку</button>
-          </div>
-          <div class="sheet-error" id="qc-error"></div>
-        </div>`;
-  }
-
-  function makeQuickConnect() {
-    const err = document.getElementById('qc-error');
-    if (err) err.textContent = '';
-    const key = (document.getElementById('qc-key').value || '').trim();
-    const name = (document.getElementById('qc-name').value || '').trim();
-    const secId = (document.getElementById('qc-section').value || '');
-    const cfg = Sync.getConfig();
-    if (!cfg.url) { if (err) err.textContent = 'Сначала сохраните адрес синхронизации'; return; }
-    if (!key) { if (err) err.textContent = 'Укажите ключ доступа для сотрудника'; return; }
-    const sec = state.sections.find((s) => s.id === secId);
-    const link = buildInviteLink({ url: cfg.url, key: key, name: name, section: sec ? sec.name : '' });
-    ui.qc = { key: key, name: name, sectionId: secId, link: link };
-    const res = document.getElementById('qc-result');
-    if (res) res.hidden = false;
-    const linkEl = document.getElementById('qc-link');
-    if (linkEl) linkEl.textContent = link;
-    drawQrForLink(link);
   }
 
   function drawQrToCanvas(canvasId, link, errId) {
@@ -2231,8 +2461,6 @@
       if (err) err.textContent = 'Слишком длинные данные для QR (' + link.length + ' симв.) — сократите имя или отправьте ссылку текстом.';
     }
   }
-
-  function drawQrForLink(link) { drawQrToCanvas('qc-qr', link, 'qc-error'); }
 
   async function copyText(text, okMsg) {
     const val = String(text == null ? '' : text);
@@ -2257,12 +2485,6 @@
     } catch (e2) {
       toast('Не удалось скопировать — выделите текст вручную');
     }
-  }
-
-  function copyInviteLink() {
-    const link = ui.qc && ui.qc.link;
-    if (!link) return;
-    copyText(link, 'Ссылка скопирована');
   }
 
   /* ---------- Переход по ссылке-приглашению (#/join?u=…&k=…&n=…&s=…) ---------- */
@@ -2302,15 +2524,15 @@
 
   function renderUsers() {
     setActiveNav('users');
-    setSub('Пользователи', '');
+    setSub('Люди', '');
     if (!isAdmin()) {
-      app.innerHTML = `<section class="screen">${emptyState('lock', 'Только для администратора', 'Раздел «Пользователи» доступен с ключом администратора.')}</section>`;
+      app.innerHTML = `<section class="screen">${emptyState('lock', 'Только для администратора', 'Раздел «Люди» доступен администратору.')}</section>`;
       return;
     }
     if (!keyMode()) {
       app.innerHTML = `<section class="screen"><div class="card">
-        <div class="section-title">${ic('users', 'ic-sm')}Пользователи</div>
-        <div class="hint">Список устройств появится после подключения синхронизации с Google Таблицей (Сводка → «Синхронизация» или «Быстрое подключение»).</div>
+        <div class="section-title">${ic('users', 'ic-sm')}Люди</div>
+        <div class="hint">Список появится после подключения синхронизации с Google Таблицей.</div>
       </div></section>`;
       return;
     }
@@ -2318,49 +2540,51 @@
     const nu = ui.newUser || null;
     const secOpts = ['<option value="">— участок не указан —</option>']
       .concat(state.sections.map((s) => `<option value="${esc(s.name)}">${esc(s.name)}</option>`)).join('');
+    const roleSeg = STAFF_ROLES.map((r) =>
+      `<button type="button" class="seg-btn${ui.nuRole === r ? ' on' : ''}" data-nu-role="${r}">${ROLE_LABEL[r]}</button>`).join('');
     let body = '';
-    if (u.loading) body = '<div class="card"><div class="hint">Загрузка списка устройств…</div></div>';
+    if (u.loading) body = '<div class="card"><div class="hint">Загрузка…</div></div>';
     else if (u.error) body = `<div class="card"><div class="sheet-error">${esc(u.error)}</div></div>`;
     else if (u.users) body = usersListHtml(u);
     else body = '<div class="card"><div class="hint">Загрузка…</div></div>';
     app.innerHTML = `<section class="screen">
-      <div class="card form-grid">
-        <div class="section-title">${ic('users', 'ic-sm')}Устройства сотрудников</div>
-        <div class="hint">Список заполняется, когда устройства синхронизируются. Смена роли создаёт устройству новый личный ключ — он придёт при следующей синхронизации. «Отключить» запрещает синхронизацию с этого устройства. Своё устройство изменить нельзя — только с другого устройства администратора.</div>
-        <button type="button" class="btn" id="users-refresh">${ic('refresh')}Обновить список</button>
-      </div>
       <div class="card form-grid" id="nu-card">
-        <div class="section-title">${ic('user', 'ic-sm')}Новый сотрудник (аккаунт)</div>
-        <div class="hint">Создайте личный код входа: имя и участок сохранятся на сервере — после переустановки приложения сотрудник введёт свой код, и роль, имя, участок вернутся сами.</div>
+        <div class="section-title">${ic('user', 'ic-sm')}Новый сотрудник</div>
+        <div class="hint">Выберите роль и нажмите «Создать». Имя и участок можно не заполнять — сотрудник укажет их сам при первом входе.</div>
+        <div class="field">
+          <span>Роль *</span>
+          <div class="segmented seg-wrap" id="nu-role-seg">${roleSeg}</div>
+        </div>
         <label class="field"><span>Имя (ФИО или ник)</span>
           <input id="nu-name" type="text" autocomplete="off" placeholder="Например: Иванов И.И.">
         </label>
         <label class="field"><span>Участок</span>
           <select id="nu-section">${secOpts}</select>
         </label>
-        <label class="field"><span>Роль</span>
-          <select id="nu-role">
-            <option value="operator">${ROLE_LABEL.operator}</option>
-            <option value="executor">${ROLE_LABEL.executor}</option>
-            <option value="admin">${ROLE_LABEL.admin}</option>
-          </select>
-        </label>
-        <button type="button" class="btn btn-primary" id="nu-create">${ic('plus')}Создать код входа и QR</button>
+        <button type="button" class="btn btn-primary" id="nu-create">${ic('qr')}Создать код входа и QR</button>
         <div class="sheet-error" id="nu-error"></div>
       </div>
       ${nu ? `<div class="card form-grid" id="nu-result">
-        <div class="section-title">${ic('check', 'ic-sm')}Сотрудник: ${esc(nu.name)}</div>
-        <div class="hint">Код входа (личный ключ) — передайте сотруднику, он также войдёт по QR-коду или ссылке:</div>
+        <div class="section-title">${ic('check', 'ic-sm')}Сотрудник: ${esc(nu.name || 'без имени')}</div>
+        <div class="hint">Код входа — передайте сотруднику; также он войдёт по QR или ссылке.</div>
         <div class="key-row"><span class="key-val" id="nu-key">${esc(nu.key)}</span></div>
-        <div class="hint">Роль: ${esc(ROLE_LABEL[nu.role] || nu.role)}${nu.section ? ' · участок: ' + esc(nu.section) : ''}</div>
+        <div class="hint">Роль: ${esc(roleLabel(nu.role))}${nu.section ? ' · участок: ' + esc(nu.section) : ''}</div>
         <canvas id="nu-qr" class="qc-qr"></canvas>
         <div class="qc-link" id="nu-link">${esc(nu.link)}</div>
         <button type="button" class="btn" id="nu-copy">${ic('clipboard')}Скопировать код входа</button>
       </div>` : ''}
+      <div class="card form-grid">
+        <div class="section-title">${ic('users', 'ic-sm')}Сотрудники</div>
+        <button type="button" class="btn" id="users-refresh">${ic('refresh')}Обновить список</button>
+      </div>
       ${body}
     </section>`;
     const rb = document.getElementById('users-refresh');
     if (rb) rb.addEventListener('click', () => { ui.users = { loading: false, error: '', users: null, keys: null }; loadUsers(); });
+    app.querySelectorAll('[data-nu-role]').forEach((b) => b.addEventListener('click', () => {
+      ui.nuRole = b.getAttribute('data-nu-role');
+      app.querySelectorAll('[data-nu-role]').forEach((x) => x.classList.toggle('on', x === b));
+    }));
     const nc = document.getElementById('nu-create');
     if (nc) nc.addEventListener('click', createNewUser);
     if (nu) {
@@ -2372,14 +2596,15 @@
     if (!u.loading && !u.users) loadUsers();
   }
 
-  /* «Новый сотрудник»: личный ключ (аккаунт) с именем и участком + QR-приглашение */
+  /* «Новый сотрудник»: роль из пула (chief / master / executor), личный код + QR.
+     Имя и участок — по желанию: сотрудник может заполнить их сам при первом входе. */
   async function createNewUser() {
     const err = document.getElementById('nu-error');
     if (err) err.textContent = '';
     const name = (document.getElementById('nu-name').value || '').trim();
     const section = (document.getElementById('nu-section').value || '').trim();
-    const role = document.getElementById('nu-role').value || 'operator';
-    if (!name) { if (err) err.textContent = 'Укажите имя сотрудника'; return; }
+    const role = ui.nuRole || '';
+    if (!role) { if (err) err.textContent = 'Выберите роль сотрудника'; return; }
     const btn = document.getElementById('nu-create');
     if (btn) btn.disabled = true;
     try {
@@ -2388,7 +2613,7 @@
       const link = buildInviteLink({ url: cfg.url, key: res.key, name: name, section: section });
       ui.newUser = { name: name, section: section, role: role, key: res.key, link: link };
       ui.users = { loading: false, error: '', users: null, keys: null };
-      toast('Сотрудник создан: ' + name);
+      toast(name ? 'Сотрудник создан: ' + name : 'Код входа создан');
       renderUsers();
     } catch (e2) {
       if (btn) btn.disabled = false;
@@ -2417,37 +2642,35 @@
   }
 
   function usersListHtml(u) {
-    const myId = (window.Sync && Sync.getDeviceId) ? Sync.getDeviceId() : '';
     const users = u.users || [];
     const cards = users.map((d) => {
       const role = d.role || '';
-      const own = d.deviceId === myId;
       const opt = (v) => `<option value="${v}"${role === v ? ' selected' : ''}>${ROLE_LABEL[v]}</option>`;
       return `<div class="card user-card${d.blocked ? ' blocked' : ''}" data-device="${esc(d.deviceId)}">
         <div class="user-head">
-          <div class="user-name">${esc(d.name || 'Без имени')}${own ? ' <span class="badge">это устройство</span>' : ''}</div>
-          <div class="user-role">${esc(ROLE_LABEL[role] || role || '—')}${d.pendingRole ? ' <span class="badge">новый ключ</span>' : ''}${d.blocked ? ' <span class="badge sev-high">отключено</span>' : ''}</div>
+          <div class="user-name">${esc(d.name || 'Без имени')}</div>
+          <div class="user-role">${esc(roleLabel(role))}${d.pendingRole ? ' <span class="badge">новый код</span>' : ''}${d.blocked ? ' <span class="badge sev-high">отключено</span>' : ''}</div>
         </div>
-        <div class="hint">${esc(d.section || 'участок не указан')} · ключ: ${esc(d.keyName || '—')}</div>
+        <div class="hint">${esc(d.section || 'участок не указан')} · код: ${esc(d.keyName || '—')}</div>
         <div class="hint">${esc(d.platform || '—')}${d.appVersion ? ' · v' + esc(d.appVersion) : ''} · был(а): ${esc(agoText(d.lastSeen))}</div>
-        ${own
-          ? '<div class="hint">Это ваше устройство — роль и блокировку меняют с другого устройства администратора. Сменить свой ключ можно в карточке аккаунта (кнопка роли в шапке).</div>'
-          : `<div class="user-actions">
-          <select class="user-role-sel" data-role-sel>${opt('operator')}${opt('executor')}${opt('admin')}</select>
+        <div class="user-actions">
+          <select class="user-role-sel" data-role-sel>${opt('chief')}${opt('master')}${opt('executor')}</select>
           <button type="button" class="btn" data-role-apply="${esc(d.deviceId)}">${ic('check')}Сменить роль</button>
           <button type="button" class="btn${d.blocked ? '' : ' btn-danger'}" data-block="${esc(d.deviceId)}" data-blocked="${d.blocked ? '1' : '0'}">${ic(d.blocked ? 'lock-open' : 'lock')}${d.blocked ? 'Разблокировать' : 'Отключить'}</button>
-        </div>`}
+          <button type="button" class="btn btn-danger" data-user-del="${esc(d.deviceId)}">${ic('trash')}Удалить</button>
+        </div>
       </div>`;
     }).join('');
     const keys = (u.keys || []).map((k) => `<div class="key-row">
         <span class="key-val">${esc(k.key)}</span>
-        <span class="hint">${esc(ROLE_LABEL[k.role] || k.role)}${k.name ? ' · ' + esc(k.name) : ''}${k.active === false ? ' · отключён' : ''}</span>
+        <span class="hint">${esc(roleLabel(k.role))}${k.name ? ' · ' + esc(k.name) : ''}${k.inUse ? ' · используется' : ''}${k.active === false ? ' · отключён' : ''}</span>
+        ${k.inUse ? '' : `<button type="button" class="btn btn-sm btn-danger" data-key-del="${esc(k.key)}">${ic('trash')}Удалить</button>`}
       </div>`).join('');
-    return `${users.length ? cards : '<div class="card"><div class="hint">Пока никто не синхронизировался. Отправьте сотруднику QR-приглашение (Сводка → «Быстрое подключение»).</div></div>'}
+    return `${users.length ? cards : '<div class="card"><div class="hint">Пока никто не подключался. Создайте сотрудника выше.</div></div>'}
       <div class="card">
-        <div class="section-title">${ic('lock', 'ic-sm')}Ключи доступа (лист _keys)</div>
-        ${keys || '<div class="hint">Ключей нет.</div>'}
-        <div class="hint">Смена роли создаёт новый персональный ключ на листе _keys. Ненужные ключи можно отключить в таблице (колонка active = FALSE).</div>
+        <div class="section-title">${ic('lock', 'ic-sm')}Коды входа</div>
+        ${keys || '<div class="hint">Кодов нет.</div>'}
+        <div class="hint">Код создаётся в «Новый сотрудник». У личного кода роль меняется в его же строке.</div>
       </div>`;
   }
 
@@ -2460,8 +2683,10 @@
       if (!role) return;
       b.disabled = true;
       try {
-        await Sync.userSetRole(id, role);
-        toast('Роль изменена: ' + ROLE_LABEL[role] + ' — устройство получит новый ключ при синхронизации');
+        const res = await Sync.userSetRole(id, role);
+        toast(res && res.mode === 'newKey'
+          ? 'Роль изменена — устройство получит новый код при синхронизации'
+          : 'Роль изменена: ' + roleLabel(role) + ' — применится при синхронизации');
         await loadUsers();
       } catch (err) {
         toast('Не удалось: ' + ((err && err.message) ? err.message : 'ошибка'));
@@ -2477,6 +2702,35 @@
       try {
         await Sync.userSetBlocked(id, next);
         toast(next ? 'Устройство отключено' : 'Устройство разблокировано');
+        await loadUsers();
+      } catch (err) {
+        toast('Не удалось: ' + ((err && err.message) ? err.message : 'ошибка'));
+        b.disabled = false;
+      }
+    }));
+    document.querySelectorAll('[data-user-del]').forEach((b) => b.addEventListener('click', async () => {
+      const id = b.getAttribute('data-user-del');
+      const card = b.closest('.user-card');
+      const nameEl = card ? card.querySelector('.user-name') : null;
+      const nm = nameEl ? nameEl.textContent : 'сотрудника';
+      if (!confirm('Удалить устройство «' + nm + '»? Код входа тоже удалится, если им никто не пользуется.')) return;
+      b.disabled = true;
+      try {
+        await Sync.userDelete(id);
+        toast('Устройство удалено');
+        await loadUsers();
+      } catch (err) {
+        toast('Не удалось: ' + ((err && err.message) ? err.message : 'ошибка'));
+        b.disabled = false;
+      }
+    }));
+    document.querySelectorAll('[data-key-del]').forEach((b) => b.addEventListener('click', async () => {
+      const key = b.getAttribute('data-key-del');
+      if (!confirm('Удалить код входа ' + key + '?')) return;
+      b.disabled = true;
+      try {
+        await Sync.keyDelete(key);
+        toast('Код входа удалён');
         await loadUsers();
       } catch (err) {
         toast('Не удалось: ' + ((err && err.message) ? err.message : 'ошибка'));
@@ -2684,6 +2938,7 @@
       await DB.migrate();
       await DB.seedIfEmpty();
       await reloadAll();
+      if (seenOpenIds() === null) initOpenSeen();
     } catch (err) {
       console.error(err);
       toast('Ошибка загрузки данных: ' + err.message);

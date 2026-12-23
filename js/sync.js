@@ -35,8 +35,12 @@
     forbidden: 'Недостаточно прав для этого действия',
     device_blocked: 'Устройство отключено администратором',
     device_not_found: 'Устройство не найдено в таблице',
-    self_action: 'Это ваше устройство — действие недоступно',
-    last_admin: 'Нельзя: это последнее устройство администратора'
+    bad_login: 'Неверный логин или пароль',
+    bad_login_format: 'Логин: латиница/цифры/._-, 2–32 символа',
+    no_admin_login: 'Логин и пароль администратора ещё не заданы (карточка аккаунта → «Логин и пароль администратора» или функция setAdminCredentials в Apps Script)',
+    weak_password: 'Пароль слишком короткий — не короче 6 символов',
+    key_in_use: 'Ключ используется устройством — сначала отключите или удалите устройство',
+    key_not_found: 'Ключ не найден'
   };
 
   /* Идентификатор устройства и профиль (те же ключи localStorage, что читает app.js) */
@@ -387,57 +391,54 @@
     }
   }
 
-  /* ---------- Первая синхронизация ---------- */
+  /* ---------- Первая синхронизация ----------
+     Если в таблице уже есть данные — она источник правды: локальные sections/cabinets/records
+     заменяются данными таблицы, ничего не отправляется (старые локальные шкафы/записи с этого
+     устройства не уедут в таблицу). Если таблица пустая (первый запуск системы) — заливаем
+     в неё локальные данные, как раньше. */
   async function firstSync(cfg) {
-    /* 1. Забираем всё, что есть в таблице */
     const resp = await requestJson(cfg.url, { v: 1, code: cfg.code, since: null, changes: null, client: clientInfo() });
     if (!resp || !resp.ok) throw serverError(resp);
     const newRole0 = applyNewKey(resp);
     cfg.code = getConfig().code;
     const remoteAll = resp.changes || {};
+    const tableCount = STORES.reduce((n, s) => n + (((remoteAll[s] && remoteAll[s].length) || 0)), 0);
+    let keyInfo = { role: newRole0 || resp.role || '', name: resp.name || '', section: resp.section || '' };
+    let skew = (Number(resp.serverTime) || Date.now()) - Date.now();
 
-    /* 2. Демо-данные в таблицу не нужны — убираем их с устройства */
+    if (tableCount > 0) {
+      for (const store of STORES) await DB.clearStore(store);
+      DB.clearDirtyAll();
+      const recvT = await applyRemote(remoteAll);
+      const rejectedT = await applyRejected(resp.rejected);
+      const cursorT = Math.max(0, (Number(resp.serverTime) || Date.now()) - OVERLAP_MS);
+      writeState({ cursor: cursorT, lastAt: Date.now(), sent: 0, recv: recvT, lastError: '',
+        role: keyInfo.role, name: keyInfo.name, section: keyInfo.section, skew: skew });
+      return { sent: 0, recv: recvT, rejected: rejectedT, applied: recvT + rejectedT };
+    }
+
+    /* таблица пустая: демо-данные убираем, локальные — заливаем */
     for (const store of STORES) {
       const raw = await DB.getAllRaw(store);
       for (const obj of raw) {
         if (obj && obj.demo) await DB.delRaw(store, obj.id);
       }
     }
-
-    /* 3. Применяем данные таблицы (побеждает более поздний updatedAt) */
     const recv0 = await applyRemote(remoteAll);
     let rejected = await applyRejected(resp.rejected);
-    let keyInfo = { role: newRole0 || resp.role || '', name: resp.name || '', section: resp.section || '' };
-    let skew = (Number(resp.serverTime) || Date.now()) - Date.now();
-
-    /* 4. Собираем локальные объекты, которых нет в таблице или которые новее */
-    const remoteMap = {};
-    for (const store of STORES) {
-      remoteMap[store] = new Map();
-      const list = (remoteAll && Array.isArray(remoteAll[store])) ? remoteAll[store] : [];
-      for (const it of list) remoteMap[store].set(it.id, it);
-    }
     const changes = { sections: [], cabinets: [], records: [] };
     let sent = 0;
     for (const store of STORES) {
       const raw = await DB.getAllRaw(store);
       for (const obj of raw) {
         if (!obj) continue;
-        const rem = remoteMap[store].get(obj.id);
-        const lu = Number(obj.updatedAt) || 0;
-        const ru = rem ? (Number(rem.updatedAt) || 0) : -1;
-        if (!rem || lu > ru) {
-          changes[store].push(stripForSend(store, obj));
-          sent++;
-        }
+        changes[store].push(stripForSend(store, obj));
+        sent++;
       }
     }
 
-    const serverTime0 = Number(resp.serverTime) || Date.now();
-    let cursor = Math.max(0, serverTime0 - OVERLAP_MS);
+    let cursor = Math.max(0, (Number(resp.serverTime) || Date.now()) - OVERLAP_MS);
     let recv = recv0;
-
-    /* 5. Отправляем своё и заодно забираем изменения, появившиеся за время запроса */
     if (sent > 0) {
       const resp2 = await requestJson(cfg.url, { v: 1, code: cfg.code, since: cursor, changes: changes, client: clientInfo() });
       if (!resp2 || !resp2.ok) throw serverError(resp2);
@@ -508,12 +509,30 @@
     return resp;
   }
 
+  /* Вход администратора по логину и паролю: сервер проверяет и возвращает админ-ключ */
+  async function adminLogin(login, password) {
+    const cfg = getConfig();
+    if (!cfg.url) throw new Error('Не указан адрес сервера');
+    if (global.navigator && global.navigator.onLine === false) {
+      throw new Error('Нет подключения к интернету');
+    }
+    const resp = await requestJson(cfg.url, { v: 1, action: 'admin_login', login: String(login || ''), password: String(password || '') });
+    if (!resp || !resp.ok) throw serverError(resp);
+    return resp;
+  }
+
+  function adminSetCredentials(login, password) {
+    return adminRequest('admin_set_credentials', { login: String(login || ''), password: String(password || '') });
+  }
+
   function usersList() { return adminRequest('users_list', {}); }
   function userCreate(name, section, role) {
     return adminRequest('user_create', { name: String(name || ''), section: String(section || ''), role: String(role || '') });
   }
   function userSetRole(deviceId, role) { return adminRequest('user_set_role', { deviceId: String(deviceId || ''), role: String(role || '') }); }
   function userSetBlocked(deviceId, blocked) { return adminRequest('user_set_blocked', { deviceId: String(deviceId || ''), blocked: !!blocked }); }
+  function userDelete(deviceId) { return adminRequest('user_delete', { deviceId: String(deviceId || '') }); }
+  function keyDelete(key) { return adminRequest('key_delete', { key: String(key || '') }); }
 
   /* ---------- Запуск синхронизации ---------- */
   async function doSync() {
@@ -600,7 +619,8 @@
     getStatus, onStatus, onData, onNotice,
     syncNow, start, pendingCount,
     getDeviceId, clientInfo,
-    usersList, userCreate, userSetRole, userSetBlocked,
+    adminLogin, adminSetCredentials,
+    usersList, userCreate, userSetRole, userSetBlocked, userDelete, keyDelete,
     /* для тестов */
     _requestJson: requestJson
   };

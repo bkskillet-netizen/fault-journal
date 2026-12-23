@@ -8,7 +8,7 @@
     if (el) el.textContent += s + '\n';
     try { fetch('/__result__', { method: 'POST', body: s }).catch(function () {}); } catch (e) {}
   }
-  var files = ['js/qr.js', 'js/db.js', 'js/util.js', 'js/sync.js', 'js/app.js', 'google/Code.gs'];
+  var files = ['js/qr.js', 'js/db.js', 'js/util.js', 'js/sync-default.js', 'js/sync.js', 'js/app.js', 'google/Code.gs'];
   function check(i) {
     if (i >= files.length) { post('SYNTAX CHECK DONE'); return; }
     fetch('/' + files[i] + '?r=' + Date.now()).then(function (r) { return r.text(); }).then(function (t) {

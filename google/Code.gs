@@ -38,16 +38,18 @@ var JSON_FIELDS = { photos: true, comments: true, history: true };
 var BOOL_FIELDS = { active: true, deleted: true };
 var NUM_FIELDS = { createdAt: true, updatedAt: true, fixedAt: true, srv: true };
 
-/* ---------- Ключи доступа по ролям (лист _keys: key | role | name | active) ----------
+/* ---------- Ключи доступа по ролям (лист _keys: key | role | name | active | section) ----------
    Роль ключа определяет, что можно менять через API:
      admin    — всё (создавать, менять, удалять);
      executor — создавать записи; менять у существующих записей только «Что сделано»,
                 статус, fixedAt, комментарии, историю; удалять нельзя;
      operator — только создавать заявки/записи (и новые участки/шкафы из формы);
                 менять существующие записи, участки и шкафы нельзя.
+   Личный ключ = «аккаунт»: name (имя сотрудника, обновляется из профиля устройства)
+   и section (участок) — по ним приложение восстанавливает профиль после переустановки.
    Ключ администратора продублирован на листе _meta (B2) — для совместимости. */
 var KEYS_SHEET = '_keys';
-var KEY_HEADER = ['key', 'role', 'name', 'active'];
+var KEY_HEADER = ['key', 'role', 'name', 'active', 'section'];
 var RECORD_FROZEN_FIELDS = ['id', 'createdAt', 'sectionId', 'sectionName', 'cabinetId', 'cabinetCode',
                             'location', 'type', 'severity', 'description', 'author', 'photos'];
 
@@ -64,7 +66,8 @@ var DEVICE_HEADER = ['deviceId', 'name', 'section', 'key', 'role', 'keyName', 'p
 /* ---------- Аудит (лист _audit): кто, каким ключом и с какого устройства менял данные ----------
    Append-only журнал. Строка добавляется на каждое принятое или отклонённое изменение,
    пришедшее через API, и на действия администратора. Клиенты этот лист не читают и не меняют;
-   колонка op: create | update | delete | rejected | set_role:<роль> | block | unblock. */
+   колонка op: create | update | delete | rejected | stale | set_role:<роль> | block | unblock
+               | create_user:<роль>. */
 var AUDIT_SHEET = '_audit';
 var AUDIT_HEADER = ['at', 'keyName', 'role', 'deviceId', 'deviceName', 'store', 'id', 'op'];
 
@@ -248,9 +251,9 @@ function setupKeys(ss, adminCode) {
     if (role) have[role] = true;
     if (String(k) === String(adminCode)) adminPresent = true;
   }
-  if (!adminPresent) sh.appendRow([adminCode, 'admin', 'Администратор', true]);
-  if (!have.executor) sh.appendRow([newKey(), 'executor', 'Исполнитель', true]);
-  if (!have.operator) sh.appendRow([newKey(), 'operator', 'Мастер цеха', true]);
+  if (!adminPresent) sh.appendRow([adminCode, 'admin', 'Администратор', true, '']);
+  if (!have.executor) sh.appendRow([newKey(), 'executor', 'Исполнитель', true, '']);
+  if (!have.operator) sh.appendRow([newKey(), 'operator', 'Мастер цеха', true, '']);
   return sh;
 }
 
@@ -264,7 +267,11 @@ function keysText(ss) {
     var k = values[r][0];
     if (k === '' || k === null || k === undefined) continue;
     var role = normRole(values[r][1]) || String(values[r][1] || '');
-    var nm = values[r][2] ? (' (' + values[r][2] + ')') : '';
+    var nm = '';
+    if (values[r][2] || values[r][4]) {
+      nm = ' (' + String(values[r][2] || '')
+        + (values[r][4] ? (values[r][2] ? ' · ' : '') + String(values[r][4]) : '') + ')';
+    }
     var off = isActiveCell(values[r][3]) ? '' : '  [ОТКЛЮЧЁН]';
     lines.push(String(k) + '  —  ' + role + nm + off);
   }
@@ -284,12 +291,12 @@ function getKeyInfo(ss, code) {
       if (!isActiveCell(values[r][3])) return null;
       var role = normRole(values[r][1]);
       if (!role) return null;
-      return { role: role, name: String(values[r][2] || '') };
+      return { role: role, name: String(values[r][2] || ''), section: String(values[r][4] || '') };
     }
   }
   var metaCode = getSyncCode(ss);
   if (metaCode && String(metaCode) === code) {
-    return { role: 'admin', name: 'Администратор' };
+    return { role: 'admin', name: 'Администратор', section: '' };
   }
   return null;
 }
@@ -388,6 +395,28 @@ function trackDevice(ss, code, info, client) {
   return { index: values.length, row: created };
 }
 
+/* Аккаунт: имя и участок из профиля устройства записываем в строку его ключа в _keys.
+   Ключ становится «аккаунтом»: после переустановки приложение восстановит имя и участок. */
+function trackAccount(ss, code, client) {
+  if (!code || !client) return;
+  var name = String(client.name || '').trim();
+  var section = String(client.section || '').trim();
+  if (!name && !section) return;
+  var sh = ss.getSheetByName(KEYS_SHEET);
+  if (!sh) return;
+  var values = sh.getDataRange().getValues();
+  for (var r = 1; r < values.length; r++) {
+    if (String(values[r][0]) !== String(code)) continue;
+    var row = values[r].slice(0);
+    while (row.length < KEY_HEADER.length) row.push('');
+    var changed = false;
+    if (name && String(row[2] || '') !== name) { row[2] = name; changed = true; }
+    if (section && String(row[4] || '') !== section) { row[4] = section; changed = true; }
+    if (changed) sh.getRange(r + 1, 1, 1, KEY_HEADER.length).setValues([row]);
+    return;
+  }
+}
+
 /* ================= Аудит: лист _audit ================= */
 
 function ensureAudit(ss) {
@@ -429,6 +458,7 @@ function handleAction(ss, info, role, payload) {
   if (!lock.tryLock(20000)) return { ok: false, error: 'busy' };
   try {
     if (action === 'users_list') return actionUsersList(ss);
+    if (action === 'user_create') return actionUserCreate(ss, info, payload);
     if (action === 'user_set_role') return actionUserSetRole(ss, info, payload);
     if (action === 'user_set_blocked') return actionUserSetBlocked(ss, info, payload);
     return { ok: false, error: 'bad_request' };
@@ -469,11 +499,38 @@ function actionUsersList(ss) {
         key: String(kv[r][0]),
         role: normRole(kv[r][1]) || String(kv[r][1] || ''),
         name: String(kv[r][2] || ''),
-        active: isActiveCell(kv[r][3])
+        active: isActiveCell(kv[r][3]),
+        section: String(kv[r][4] || '')
       });
     }
   }
   return { ok: true, users: users, keys: keys, serverTime: Date.now() };
+}
+
+/* Новый сотрудник (аккаунт): личный ключ с именем и участком; возвращает ключ */
+function actionUserCreate(ss, info, payload) {
+  var name = String(payload.name || '').trim();
+  var section = String(payload.section || '').trim();
+  var role = normRole(payload.role);
+  if (!name || !role) return { ok: false, error: 'bad_request' };
+  var ksh = ensureKeys(ss);
+  var k = newKey();
+  ksh.appendRow([k, role, name, true, section]);
+  appendAudit(ss, [auditRow(Date.now(), info, 'admin', null, '_keys', k, 'create_user:' + role)]);
+  return { ok: true, key: k, role: role, name: name, section: section };
+}
+
+/* Последнее ли это активное устройство с ролью admin (кроме указанного)? */
+function isLastAdminDevice(ss, exceptId) {
+  var dsh = ss.getSheetByName(DEVICES_SHEET);
+  if (!dsh) return false;
+  var dv = dsh.getDataRange().getValues();
+  for (var i = 1; i < dv.length; i++) {
+    if (!dv[i][0]) continue;
+    if (String(dv[i][0]) === String(exceptId)) continue;
+    if (String(dv[i][4] || '') === 'admin' && !isTrueCell(dv[i][10])) return false;
+  }
+  return true;
 }
 
 /* Смена роли устройства: создаём персональный ключ с нужной ролью и отдаём его устройству */
@@ -481,6 +538,7 @@ function actionUserSetRole(ss, info, payload) {
   var deviceId = String(payload.deviceId || '');
   var target = normRole(payload.role);
   if (!deviceId || !target) return { ok: false, error: 'bad_request' };
+  if (payload.clientId && String(payload.clientId) === deviceId) return { ok: false, error: 'self_action' };
   var dsh = ensureDevices(ss);
   var dv = dsh.getDataRange().getValues();
   var idx = -1;
@@ -490,10 +548,15 @@ function actionUserSetRole(ss, info, payload) {
   if (idx === -1) return { ok: false, error: 'device_not_found' };
   var row = dv[idx].slice(0);
   while (row.length < DEVICE_HEADER.length) row.push('');
+  if (String(row[4] || '') === 'admin' && target !== 'admin' && isLastAdminDevice(ss, deviceId)) {
+    return { ok: false, error: 'last_admin' };
+  }
   var ksh = ensureKeys(ss);
   var k = newKey();
+  var oldInfo = getKeyInfo(ss, String(row[3] || ''));
+  var sec = oldInfo ? (oldInfo.section || '') : '';
   var who = String(row[1] || '').trim() || 'Пользователь';
-  ksh.appendRow([k, target, who, true]);
+  ksh.appendRow([k, target, who, true, sec]);
   row[4] = target;
   row[11] = k;
   dsh.getRange(idx + 1, 1, 1, DEVICE_HEADER.length).setValues([row]);
@@ -504,6 +567,7 @@ function actionUserSetRole(ss, info, payload) {
 function actionUserSetBlocked(ss, info, payload) {
   var deviceId = String(payload.deviceId || '');
   if (!deviceId) return { ok: false, error: 'bad_request' };
+  if (payload.clientId && String(payload.clientId) === deviceId) return { ok: false, error: 'self_action' };
   var dsh = ensureDevices(ss);
   var dv = dsh.getDataRange().getValues();
   var idx = -1;
@@ -511,6 +575,9 @@ function actionUserSetBlocked(ss, info, payload) {
     if (String(dv[i][0]) === deviceId) { idx = i; break; }
   }
   if (idx === -1) return { ok: false, error: 'device_not_found' };
+  if (payload.blocked && String(dv[idx][4] || '') === 'admin' && isLastAdminDevice(ss, deviceId)) {
+    return { ok: false, error: 'last_admin' };
+  }
   dsh.getRange(idx + 1, 11).setValue(!!payload.blocked);
   appendAudit(ss, [auditRow(Date.now(), info, 'admin', null, '_devices', deviceId, payload.blocked ? 'block' : 'unblock')]);
   return { ok: true, blocked: !!payload.blocked };
@@ -538,6 +605,11 @@ function handle(payload) {
     var codeStr = String(payload.code || '');
     var auditRows = [];
     var dev = null;
+    if (payload.client) {
+      trackAccount(ss, codeStr, payload.client);
+      var fresh = getKeyInfo(ss, codeStr);
+      if (fresh) info = fresh;
+    }
     if (payload.client && payload.client.id) {
       dev = trackDevice(ss, codeStr, info, payload.client);
       if (dev && isTrueCell(dev.row[10])) return { ok: false, error: 'device_blocked' };
@@ -587,6 +659,16 @@ function handle(payload) {
             values[idx] = row;
           }
           auditRows.push(auditRow(nowMs, info, role, dev, name, id, op));
+        } else if (idx !== undefined) {
+          /* Пришла версия «старше» серверной. Если содержимое отличается — сообщаем
+             устройству (reason: stale) с серверной строкой: клиент откатится и покажет
+             предупреждение вместо молчаливой потери правки. Повтор того же — не ошибка. */
+          var curObj = rowToObj(schema, values[idx]);
+          var incObj = rowToObj(schema, schemaToRow(schema, it, curObj.srv || 0));
+          if (contentKey(schema, curObj) !== contentKey(schema, incObj)) {
+            rejected.push({ store: name, id: id, reason: 'stale', row: curObj });
+            auditRows.push(auditRow(nowMs, info, role, dev, name, id, 'stale'));
+          }
         }
       }
 
@@ -604,7 +686,8 @@ function handle(payload) {
 
     var serverTime = Date.now();
     if (serverTime < nowMs) serverTime = nowMs;
-    var resp = { ok: true, serverTime: serverTime, changes: out, rejected: rejected, role: role, name: info.name };
+    var resp = { ok: true, serverTime: serverTime, changes: out, rejected: rejected, role: role,
+                 name: info.name, section: info.section || '' };
     /* отложенный ключ (смена роли администратором) — отдаём устройству и очищаем */
     if (dev) {
       var nk = String(dev.row[11] || '');
@@ -651,6 +734,32 @@ function schemaToRow(schema, it, nowMs) {
     row.push(v);
   }
   return row;
+}
+
+/* Канонический вид значения (ключи объектов отсортированы) — чтобы сравнивать содержимое
+   независимо от порядка ключей в JSON */
+function canonVal(v) {
+  if (v === null || typeof v !== 'object') return v;
+  if (Object.prototype.toString.call(v) === '[object Array]') {
+    var a = [];
+    for (var i = 0; i < v.length; i++) a.push(canonVal(v[i]));
+    return a;
+  }
+  var keys = Object.keys(v).sort();
+  var o = {};
+  for (var k = 0; k < keys.length; k++) o[keys[k]] = canonVal(v[keys[k]]);
+  return o;
+}
+
+/* Строка сравнения содержимого объекта без служебных полей srv и updatedAt */
+function contentKey(schema, obj) {
+  var copy = {};
+  for (var c = 0; c < schema.length; c++) {
+    var f = schema[c];
+    if (f === 'srv' || f === 'updatedAt') continue;
+    copy[f] = (obj[f] === undefined) ? null : obj[f];
+  }
+  return JSON.stringify(canonVal(copy));
 }
 
 /* Строка листа → объект (JSON-строки обратно в массивы, числа и флаги — в типы) */

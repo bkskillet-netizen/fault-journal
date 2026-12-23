@@ -197,6 +197,10 @@
       await W.Sync.syncNow();
       check('7d. executor key works: sync ok', W.Sync.getStatus().phase === 'ok' && W.Sync.getConfig().code === 'test-executor');
 
+      /* второе (чужое) устройство — для проверок смены роли и блокировки */
+      await W.Sync._requestJson(SYNC_URL, { v: 1, code: 'test-operator', since: null, changes: null,
+        client: { id: 'other-dev-1', name: 'Петров П.П.', section: 'Цех 2', platform: 'Android', appVersion: '1.0' } });
+
       /* ---------- 8. «Пользователи»: список устройств и ключей ---------- */
       W.Sync.setConfig(SYNC_URL, CODE);
       await W.Sync.syncNow();
@@ -213,56 +217,59 @@
         cardTxt.indexOf('это устройство') !== -1 && usersTxt.indexOf(CODE) !== -1
         && usersTxt.indexOf('test-operator') !== -1 && usersTxt.indexOf('test-executor') !== -1);
 
-      /* ---------- 9. Смена роли устройству → персональный ключ ---------- */
-      var sel = D.querySelector('.user-card .user-role-sel');
+      /* ---------- 9. Смена роли ЧУЖОМУ устройству → персональный ключ ---------- */
+      var otherCard = D.querySelector('.user-card[data-device="other-dev-1"]');
+      var sel = otherCard.querySelector('.user-role-sel');
       sel.value = 'executor';
-      D.querySelector('[data-role-apply]').click();
-      var d2 = await waitDump(function (d) { var r = devRow(d, devId); return r && r.newKey && r.role === 'executor'; }, 8000, 'pending newKey');
-      var row2 = devRow(d2, devId);
+      otherCard.querySelector('[data-role-apply]').click();
+      var d2 = await waitDump(function (d) { var r = devRow(d, 'other-dev-1'); return r && r.newKey && r.role === 'executor'; }, 8000, 'pending newKey');
+      var row2 = devRow(d2, 'other-dev-1');
       var newKeyVal = row2.newKey;
       check('9. role change: pending newKey set (not the admin key), key added to _keys',
         !!newKeyVal && newKeyVal !== CODE && Object.keys(d2.keys || {}).indexOf(newKeyVal) !== -1
         && Object.keys(d2.keys || {}).length === 4,
         'nk=' + newKeyVal + ' keys=' + Object.keys(d2.keys || {}).length);
-      await waitFor(function () { var c = D.querySelector('.user-card'); return c && c.textContent.indexOf('новый ключ') !== -1; }, 5000, 'pending badge');
-      check('9b. users card shows «новый ключ» badge', true);
-      var audRole = (d2.audit || []).filter(function (x) { return x.op === 'set_role:executor' && x.id === devId; });
-      check('9c. audit log records admin role change', audRole.length === 1 && audRole[0].keyName === 'Администратор' && audRole[0].role === 'admin',
+      await waitFor(function () { var c = D.querySelector('.user-card[data-device="other-dev-1"]'); return c && c.textContent.indexOf('новый ключ') !== -1; }, 5000, 'pending badge');
+      check('9b. other device card shows «новый ключ» badge', true);
+      var audRole = (d2.audit || []).filter(function (x) { return x.op === 'set_role:executor' && x.id === 'other-dev-1'; });
+      check('9c. audit log records admin role change', audRole.length === 1 && audRole[0].keyName === invName && audRole[0].role === 'admin',
         JSON.stringify(audRole).slice(0, 160));
 
-      /* доставка нового ключа этому же устройству при следующей синхронизации */
-      await W.Sync.syncNow();
-      await waitFor(function () { return W.Sync.getStatus().role === 'executor'; }, 8000, 'role executor after newKey');
-      var curCode = W.Sync.getConfig().code;
-      check('10. newKey delivered: device switched to personal key and new role',
-        curCode === newKeyVal && curCode !== CODE && W.Sync.getStatus().role === 'executor',
-        'code=' + curCode + ' role=' + W.Sync.getStatus().role);
-      await W.Sync.syncNow();
-      var d3 = await waitDump(function (d) { var r = devRow(d, devId); return r && r.key === newKeyVal && !r.newKey; }, 8000, 'row uses new key');
-      var row3 = devRow(d3, devId);
-      check('10b. next sync with new key updates the device row', row3.role === 'executor' && !row3.newKey, JSON.stringify(row3).slice(0, 200));
+      /* доставка нового ключа этому устройству при его следующей синхронизации */
+      var deliv = await W.Sync._requestJson(SYNC_URL, { v: 1, code: 'test-operator', since: null, changes: null,
+        client: { id: 'other-dev-1', name: 'Петров П.П.', section: 'Цех 2', platform: 'Android', appVersion: '1.0' } });
+      check('10. newKey delivered to the device on next sync',
+        !!deliv && deliv.ok === true && deliv.newKey === newKeyVal && deliv.newRole === 'executor',
+        JSON.stringify({ nk: deliv && deliv.newKey, nr: deliv && deliv.newRole }));
+      var deliv2 = await W.Sync._requestJson(SYNC_URL, { v: 1, code: newKeyVal, since: null, changes: null,
+        client: { id: 'other-dev-1', name: 'Петров П.П.', section: 'Цех 2', platform: 'Android', appVersion: '1.0' } });
+      var d3 = await waitDump(function (d) { var r = devRow(d, 'other-dev-1'); return r && r.key === newKeyVal && !r.newKey; }, 8000, 'row uses new key');
+      var row3 = devRow(d3, 'other-dev-1');
+      check('10b. next sync with new key updates the device row',
+        !!deliv2 && deliv2.ok === true && row3.role === 'executor' && !row3.newKey, JSON.stringify(row3).slice(0, 200));
 
-      /* ---------- 11. Блокировка и разблокировка устройства ---------- */
+      /* ---------- 11. Блокировка и разблокировка ЧУЖОГО устройства ---------- */
       W.Sync.setConfig(SYNC_URL, CODE);
       await W.Sync.syncNow();
       await sleep(200);
       await waitFor(function () { return W.Sync.getStatus().role === 'admin'; }, 5000, 'admin for block');
-      await waitFor(function () { return !!D.querySelector('.user-card'); }, 8000, 'users list for block');
-      D.querySelector('[data-block]').click();
-      var dBlock = await waitDump(function (d) { var r = devRow(d, devId); return r && r.blocked === true; }, 8000, 'blocked true');
-      await waitFor(function () { var c = D.querySelector('.user-card'); return c && c.textContent.indexOf('отключено') !== -1; }, 5000, 'blocked badge');
-      check('11. block device: server row blocked, card shows «отключено»', true);
-      var audBlock = (dBlock.audit || []).filter(function (x) { return x.op === 'block' && x.id === devId; });
-      check('11a. audit log records block action', audBlock.length === 1 && audBlock[0].keyName === 'Администратор',
+      await waitFor(function () { return !!D.querySelector('.user-card[data-device="other-dev-1"]'); }, 8000, 'users list for block');
+      D.querySelector('.user-card[data-device="other-dev-1"] [data-block]').click();
+      var dBlock = await waitDump(function (d) { var r = devRow(d, 'other-dev-1'); return r && r.blocked === true; }, 8000, 'blocked true');
+      await waitFor(function () { var c = D.querySelector('.user-card[data-device="other-dev-1"]'); return c && c.textContent.indexOf('отключено') !== -1; }, 5000, 'blocked badge');
+      check('11. block other device: server row blocked, card shows «отключено»', true);
+      var audBlock = (dBlock.audit || []).filter(function (x) { return x.op === 'block' && x.id === 'other-dev-1'; });
+      check('11a. audit log records block action', audBlock.length === 1 && audBlock[0].keyName === invName,
         JSON.stringify(audBlock).slice(0, 160));
-      var blockedErr = '';
-      try { await W.Sync.syncNow(); } catch (e3) { blockedErr = (e3 && e3.message) ? e3.message : String(e3); }
-      check('11b. blocked device sync rejected with clear message', blockedErr.indexOf('отключено администратором') !== -1, 'err=' + blockedErr);
-      D.querySelector('[data-block]').click();
-      await waitDump(function (d) { var r = devRow(d, devId); return r && r.blocked === false; }, 8000, 'blocked false');
+      var blkResp = await W.Sync._requestJson(SYNC_URL, { v: 1, code: newKeyVal, since: null, changes: null,
+        client: { id: 'other-dev-1', name: 'Петров П.П.', section: 'Цех 2', platform: 'Android', appVersion: '1.0' } });
+      check('11b. blocked device sync rejected', !!blkResp && blkResp.ok === false && blkResp.error === 'device_blocked', JSON.stringify(blkResp));
+      D.querySelector('.user-card[data-device="other-dev-1"] [data-block]').click();
+      await waitDump(function (d) { var r = devRow(d, 'other-dev-1'); return r && r.blocked === false; }, 8000, 'blocked false');
       await sleep(250);
-      var resAfter = await W.Sync.syncNow();
-      check('11c. unblocked device syncs again', !!resAfter && W.Sync.getStatus().phase === 'ok');
+      var okResp = await W.Sync._requestJson(SYNC_URL, { v: 1, code: newKeyVal, since: null, changes: null,
+        client: { id: 'other-dev-1', name: 'Петров П.П.', section: 'Цех 2', platform: 'Android', appVersion: '1.0' } });
+      check('11c. unblocked device syncs again', !!okResp && okResp.ok === true);
 
       /* ---------- 12. Права: действия администратора недоступны с другим ключом ---------- */
       W.Sync.setConfig(SYNC_URL, 'test-operator');
@@ -270,6 +277,67 @@
       try { await W.Sync.usersList(); } catch (e4) { forb = (e4 && e4.message) ? e4.message : String(e4); }
       check('12. operator key cannot call admin actions', forb.indexOf('Недостаточно прав') !== -1, 'err=' + forb);
       W.Sync.setConfig(SYNC_URL, CODE);
+
+      /* ---------- 13. Своё устройство защищено; последний админ защищён ---------- */
+      W.Sync.setConfig(SYNC_URL, CODE);
+      await W.Sync.syncNow();
+      await waitFor(function () { return W.Sync.getStatus().role === 'admin'; }, 5000, 'admin for self checks');
+      await sleep(200);
+      W.location.hash = '#/journal';
+      await sleep(120);
+      W.location.hash = '#/users';
+      await waitFor(function () { return !!D.querySelector('.user-card') && !!D.getElementById('nu-name'); }, 8000, 'users list for self checks');
+      var ownCard = D.querySelector('.user-card[data-device="' + devId + '"]');
+      check('13. own card: no role/block controls, hint shown', !!ownCard
+        && !ownCard.querySelector('[data-block]') && !ownCard.querySelector('[data-role-apply]') && !ownCard.querySelector('.user-role-sel')
+        && ownCard.textContent.indexOf('Это ваше устройство') !== -1);
+      var selfErr = '';
+      try { await W.Sync.userSetBlocked(devId, true); } catch (e5) { selfErr = (e5 && e5.message) ? e5.message : String(e5); }
+      var selfErr2 = '';
+      try { await W.Sync.userSetRole(devId, 'operator'); } catch (e6) { selfErr2 = (e6 && e6.message) ? e6.message : String(e6); }
+      check('13b. server rejects self block / self role change',
+        selfErr.indexOf('Это ваше устройство') !== -1 && selfErr2.indexOf('Это ваше устройство') !== -1,
+        'block=' + selfErr + ' | role=' + selfErr2);
+      var lastA = await W.Sync._requestJson(SYNC_URL, { v: 1, code: CODE, action: 'user_set_blocked', deviceId: devId, blocked: true, clientId: 'another-admin-dev' });
+      var lastR = await W.Sync._requestJson(SYNC_URL, { v: 1, code: CODE, action: 'user_set_role', deviceId: devId, role: 'operator', clientId: 'another-admin-dev' });
+      check('13c. last admin device cannot be blocked or demoted',
+        !!lastA && lastA.ok === false && lastA.error === 'last_admin'
+        && !!lastR && lastR.ok === false && lastR.error === 'last_admin',
+        JSON.stringify(lastA) + ' / ' + JSON.stringify(lastR));
+
+      /* ---------- 14. Новый сотрудник (аккаунт): код входа, QR, вход после «переустановки» ---------- */
+      var created = await W.Sync.userCreate('Сидоров С.С.', 'Цех 2', 'executor');
+      var dKeys = await dumpMock();
+      var ck = created && created.key;
+      check('14. user_create: new personal key with name and section',
+        !!ck && ck.length === 16 && !!dKeys.keys[ck] && dKeys.keys[ck].role === 'executor'
+        && dKeys.keys[ck].name === 'Сидоров С.С.' && dKeys.keys[ck].section === 'Цех 2',
+        JSON.stringify(dKeys.keys[ck]));
+      var dAud = (dKeys.audit || []).filter(function (x) { return x.op === 'create_user:executor' && x.id === ck; });
+      check('14b. audit log records user creation', dAud.length === 1 && dAud[0].keyName === invName, JSON.stringify(dAud).slice(0, 160));
+      /* форма «Новый сотрудник» в интерфейсе */
+      D.getElementById('nu-name').value = 'Кузнецов К.К.';
+      D.getElementById('nu-role').value = 'operator';
+      D.getElementById('nu-create').click();
+      await waitFor(function () { return !!D.getElementById('nu-result') && !!D.getElementById('nu-key'); }, 6000, 'new user result');
+      var nuKey = D.getElementById('nu-key').textContent.trim();
+      var dNu = await dumpMock();
+      check('14c. UI «Новый сотрудник»: key, QR and invite link shown',
+        /^[0-9a-f]{16}$/.test(nuKey) && !!dNu.keys[nuKey] && dNu.keys[nuKey].role === 'operator'
+        && dNu.keys[nuKey].name === 'Кузнецов К.К.' && D.getElementById('nu-qr').width > 100
+        && D.getElementById('nu-link').textContent.indexOf('&k=' + nuKey) !== -1,
+        'key=' + nuKey + ' w=' + D.getElementById('nu-qr').width);
+      /* «переустановка»: пустой профиль + вход по коду аккаунта -> роль, имя, участок с сервера */
+      W.localStorage.removeItem('fj_profile');
+      W.Sync.setConfig(SYNC_URL, ck);
+      await W.Sync.syncNow();
+      await waitFor(function () { return W.Sync.getStatus().role === 'executor'; }, 6000, 'executor by account key');
+      await sleep(150);
+      var prof2 = {};
+      try { prof2 = JSON.parse(W.localStorage.getItem('fj_profile') || '{}'); } catch (e7) { prof2 = {}; }
+      check('14d. login by account code restores role, name and section',
+        W.Sync.getStatus().role === 'executor' && prof2.name === 'Сидоров С.С.' && prof2.sectionName === 'Цех 2',
+        JSON.stringify(prof2));
 
       log('TOTAL: ' + okCount + ' OK, ' + failCount + ' FAIL');
       log('ALL DONE');

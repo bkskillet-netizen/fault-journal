@@ -217,9 +217,11 @@
       dump = await dumpMock();
       mRec = recById(mockStore(dump, 'records'), rec.id);
       var afterConflict = (await W.DB.getAll('records'))[0];
-      check('19. stale local edit rejected, remote wins',
-        mRec.solution === 'Приехал инженер, заменил реле' && afterConflict.solution === 'Приехал инженер, заменил реле',
-        'local=' + afterConflict.solution);
+      check('19. stale local edit reported (reason stale), remote wins',
+        res.rejected === 1 && mRec.solution === 'Приехал инженер, заменил реле' && afterConflict.solution === 'Приехал инженер, заменил реле',
+        'rejected=' + res.rejected + ' local=' + afterConflict.solution);
+      var audStale = (dump.audit || []).filter(function (x) { return x.op === 'stale' && x.id === rec.id; });
+      check('19b. audit log records stale attempt', audStale.length >= 1, JSON.stringify(audStale).slice(0, 160));
 
       /* ---------- Удаление на «устройстве C»: надгробие ---------- */
       var tomb = { id: rec.id, deleted: true, updatedAt: Date.now() + 100 };
@@ -421,6 +423,7 @@
       check('42. operator: header indicator visible', D.getElementById('sync-indicator').style.display !== 'none');
       check('42b. operator: no «Люди» tab, role button not admin', D.getElementById('nav-users').style.display === 'none'
         && !D.getElementById('role-toggle').classList.contains('role-admin'));
+      check('42c. sync status exposes clock skew', typeof W.Sync.getStatus().skew === 'number', 'skew=' + W.Sync.getStatus().skew);
 
       /* ---------- Ручной ввод кода наклейки (сценарий iPhone, где нет BarcodeDetector) ---------- */
       W.location.hash = '#/cabinets';

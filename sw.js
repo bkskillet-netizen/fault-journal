@@ -1,5 +1,5 @@
 /* Service worker: офлайн-кэш приложения (cache-first + фоновое обновление) */
-const CACHE = 'fj-cache-v8';
+const CACHE = 'fj-cache-v9';
 const ASSETS = [
   './',
   './index.html',
@@ -7,6 +7,7 @@ const ASSETS = [
   './js/qr.js',
   './js/db.js',
   './js/util.js',
+  './js/sync-default.js',
   './js/sync.js',
   './js/app.js',
   './manifest.json',

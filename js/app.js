@@ -33,6 +33,7 @@
     role: null,
     pendingInvite: null,
     qc: null,
+    newUser: null,
     users: { loading: false, error: '', users: null, keys: null }
   };
 
@@ -144,6 +145,31 @@
   /* Режим ключа: синхронизация настроена — роль определяется ключом доступа,
      ручной выбор роли и PIN не используются. Без синхронизации — прежний режим. */
   function keyMode() { return !!(window.Sync && Sync.isConfigured()); }
+
+  /* Имена ключей, созданных setup() по умолчанию — это не имя человека:
+     профиль из такого ключа не подставляем (пока сотрудник сам не укажет имя) */
+  const DEFAULT_KEY_NAMES = ['Администратор', 'Исполнитель', 'Мастер цеха'];
+  let skewWarned = false;
+
+  /* Аккаунт = личный ключ в _keys: если локальный профиль пуст, а сервер вернул
+     имя/участок ключа — заполняем. После переустановки всё возвращается само. */
+  function applyServerProfile(st) {
+    if (!st || !st.configured) return;
+    const p = getProfile();
+    let changed = false;
+    const nm = String(st.name || '').trim();
+    const sec = String(st.section || '').trim();
+    if (!p.name && nm && DEFAULT_KEY_NAMES.indexOf(nm) === -1) { p.name = nm; changed = true; }
+    if (!p.sectionName && sec) { p.sectionName = sec; changed = true; }
+    if (!changed) return;
+    if (p.sectionName) {
+      const s = state.sections.find((x) => x.name === p.sectionName);
+      if (s) p.sectionId = s.id;
+    }
+    saveProfile(p);
+    if (p.name) { try { localStorage.setItem(LS_AUTHOR, p.name); } catch (e) { /* ignore */ } }
+    if (ui.add && p.name && !ui.add.author) ui.add.author = p.name;
+  }
 
   function isAdmin() { return ui.role === 'admin'; }
   function canResolve() { return ui.role === 'executor' || ui.role === 'admin'; }
@@ -358,16 +384,22 @@
     const inv = invite || {};
     const cfg = (window.Sync && Sync.getConfig) ? Sync.getConfig() : { url: '', code: '' };
     ui.pendingInvite = { name: inv.name || '', section: inv.section || '' };
+    const urlVal = String(inv.url || cfg.url || '');
+    let urlShort = urlVal;
+    try { urlShort = new URL(urlVal).host; } catch (e) { /* ignore */ }
+    const urlField = `<label class="field"><span>Адрес веб-приложения (URL)</span>
+          <input id="cn-url" type="text" inputmode="url" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="https://script.google.com/macros/s/…/exec" value="${esc(urlVal)}">
+        </label>`;
     const sheet = openConnOverlay(`
       <div class="sheet-title">${ic('cloud', 'ic-sm')}Подключение к журналу</div>
-      <div class="sheet-sub">Введите адрес веб-приложения (URL из настроек Google Apps Script) и свой ключ доступа — роль на устройстве определится по ключу автоматически.</div>
+      <div class="sheet-sub">Введите свой код входа — личный ключ сотрудника (лист _keys таблицы). Роль, имя и участок определятся по ключу автоматически.</div>
       <div class="form-grid">
-        <label class="field"><span>Адрес веб-приложения (URL)</span>
-          <input id="cn-url" type="text" inputmode="url" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="https://script.google.com/macros/s/…/exec" value="${esc(inv.url || cfg.url || '')}">
-        </label>
-        <label class="field"><span>Ключ доступа</span>
+        <label class="field"><span>Код входа (личный ключ)</span>
           <input id="cn-key" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" placeholder="Ключ с листа _keys таблицы" value="${esc(inv.key || cfg.code || '')}">
         </label>
+        ${urlVal
+          ? `<details class="cn-details"><summary>Сервер: ${esc(urlShort)} (изменить)</summary>${urlField}</details>`
+          : urlField}
       </div>
       ${(inv.name || inv.section) ? `<div class="hint" id="cn-invite-info">Приглашение: ${esc(inv.name || '—')}${inv.section ? ' · участок: ' + esc(inv.section) : ''}</div>` : ''}
       <details class="cn-details">
@@ -528,12 +560,19 @@
         <div class="hint">${esc(prof.name || 'Имя не указано')}${prof.sectionName ? ' · ' + esc(prof.sectionName) : ''}</div>
         <div class="hint">${cfg.url ? 'Подключено: ' + esc(cfg.url) : 'Синхронизация не настроена'}</div>
       </div>
+      <div class="card acc-card">
+        <div class="hint">Мой код входа (личный ключ) — сохраните его: по нему можно войти с нового телефона или после переустановки:</div>
+        <div class="key-row"><span class="key-val" id="acc-code">${esc(cfg.code || '—')}</span></div>
+        <button type="button" class="btn" id="acc-copy">${ic('clipboard')}Скопировать код входа</button>
+      </div>
       <button type="button" class="btn btn-block" id="acc-profile">${ic('user')}Имя и участок</button>
       <button type="button" class="btn btn-block" id="acc-key">${ic('cloud')}Изменить ключ / адрес</button>
       <button type="button" class="btn btn-ghost btn-block" id="acc-cancel">Закрыть</button>
     `);
     sheet.querySelector('#acc-profile').addEventListener('click', () => { closeConnOverlay(); openProfileSheet(); });
     sheet.querySelector('#acc-key').addEventListener('click', () => { closeConnOverlay(); openConnectSheet(false); });
+    const accCopy = sheet.querySelector('#acc-copy');
+    if (accCopy) accCopy.addEventListener('click', () => copyText(cfg.code, 'Код входа скопирован'));
     sheet.querySelector('#acc-cancel').addEventListener('click', closeConnOverlay);
   }
 
@@ -1911,7 +1950,17 @@
     const rl = syncRoleLabel(st.role);
     if (rl) s += ' · ключ: ' + rl + (st.name && st.name !== rl ? ' — ' + st.name : '');
     if (st.pending) s += ' · ждут отправки: ' + st.pending;
+    const sk = skewText(st);
+    if (sk) s += ' · ' + sk;
     return s;
+  }
+
+  /* Предупреждение о расхождении часов устройства с сервером (> 3 мин) */
+  function skewText(st) {
+    if (!st || typeof st.skew !== 'number') return '';
+    const mins = Math.round(Math.abs(st.skew) / 60000);
+    if (mins < 3) return '';
+    return '⚠ время на устройстве отличается от сервера на ' + mins + ' мин — правки могут не применяться';
   }
 
   function syncRoleLabel(role) {
@@ -1949,7 +1998,8 @@
     try {
       const res = await Sync.syncNow();
       if (res.rejected) {
-        toast('Синхронизировано, но отклонено изменений: ' + res.rejected + ' — недостаточно прав ключа');
+        toast('Синхронизировано; сервер отклонил изменений: ' + res.rejected
+          + ' — недостаточно прав или на сервере более новая версия');
       } else {
         toast('Синхронизировано: отправлено ' + res.sent + ', получено ' + res.recv);
       }
@@ -1974,6 +2024,13 @@
     if (line) line.textContent = syncStatusText(st);
     const nowBtn = document.getElementById('btn-sync-now');
     if (nowBtn) nowBtn.disabled = !st.configured;
+    applyServerProfile(st);
+    if (!skewWarned && st && st.configured && st.phase === 'ok' && typeof st.skew === 'number'
+      && Math.abs(st.skew) > 180000) {
+      skewWarned = true;
+      toast('Время на устройстве отличается от сервера на ' + Math.round(Math.abs(st.skew) / 60000)
+        + ' мин — правки могут не применяться. Включите автоматическое время.');
+    }
     applyRoleFromKey(st);
   }
 
@@ -2162,9 +2219,9 @@
     drawQrForLink(link);
   }
 
-  function drawQrForLink(link) {
-    const cv = document.getElementById('qc-qr');
-    const err = document.getElementById('qc-error');
+  function drawQrToCanvas(canvasId, link, errId) {
+    const cv = document.getElementById(canvasId);
+    const err = errId ? document.getElementById(errId) : null;
     if (!cv || !window.FJQR) return;
     try {
       FJQR.toCanvas(cv, link, { quiet: 4, scale: 4 });
@@ -2175,29 +2232,37 @@
     }
   }
 
-  async function copyInviteLink() {
-    const link = ui.qc && ui.qc.link;
-    if (!link) return;
+  function drawQrForLink(link) { drawQrToCanvas('qc-qr', link, 'qc-error'); }
+
+  async function copyText(text, okMsg) {
+    const val = String(text == null ? '' : text);
+    if (!val) return;
     try {
       if (navigator.clipboard && navigator.clipboard.writeText) {
-        await navigator.clipboard.writeText(link);
-        toast('Ссылка скопирована');
+        await navigator.clipboard.writeText(val);
+        toast(okMsg || 'Скопировано');
         return;
       }
     } catch (e) { /* запасной способ ниже */ }
     try {
       const ta = document.createElement('textarea');
-      ta.value = link;
+      ta.value = val;
       ta.style.position = 'fixed';
       ta.style.opacity = '0';
       document.body.appendChild(ta);
       ta.select();
       document.execCommand('copy');
       document.body.removeChild(ta);
-      toast('Ссылка скопирована');
+      toast(okMsg || 'Скопировано');
     } catch (e2) {
-      toast('Не удалось скопировать — выделите ссылку вручную');
+      toast('Не удалось скопировать — выделите текст вручную');
     }
+  }
+
+  function copyInviteLink() {
+    const link = ui.qc && ui.qc.link;
+    if (!link) return;
+    copyText(link, 'Ссылка скопирована');
   }
 
   /* ---------- Переход по ссылке-приглашению (#/join?u=…&k=…&n=…&s=…) ---------- */
@@ -2250,6 +2315,9 @@
       return;
     }
     const u = ui.users;
+    const nu = ui.newUser || null;
+    const secOpts = ['<option value="">— участок не указан —</option>']
+      .concat(state.sections.map((s) => `<option value="${esc(s.name)}">${esc(s.name)}</option>`)).join('');
     let body = '';
     if (u.loading) body = '<div class="card"><div class="hint">Загрузка списка устройств…</div></div>';
     else if (u.error) body = `<div class="card"><div class="sheet-error">${esc(u.error)}</div></div>`;
@@ -2258,15 +2326,74 @@
     app.innerHTML = `<section class="screen">
       <div class="card form-grid">
         <div class="section-title">${ic('users', 'ic-sm')}Устройства сотрудников</div>
-        <div class="hint">Список заполняется, когда устройства синхронизируются. Смена роли создаёт устройству новый личный ключ — он придёт при следующей синхронизации. «Отключить» запрещает синхронизацию с этого устройства.</div>
+        <div class="hint">Список заполняется, когда устройства синхронизируются. Смена роли создаёт устройству новый личный ключ — он придёт при следующей синхронизации. «Отключить» запрещает синхронизацию с этого устройства. Своё устройство изменить нельзя — только с другого устройства администратора.</div>
         <button type="button" class="btn" id="users-refresh">${ic('refresh')}Обновить список</button>
       </div>
+      <div class="card form-grid" id="nu-card">
+        <div class="section-title">${ic('user', 'ic-sm')}Новый сотрудник (аккаунт)</div>
+        <div class="hint">Создайте личный код входа: имя и участок сохранятся на сервере — после переустановки приложения сотрудник введёт свой код, и роль, имя, участок вернутся сами.</div>
+        <label class="field"><span>Имя (ФИО или ник)</span>
+          <input id="nu-name" type="text" autocomplete="off" placeholder="Например: Иванов И.И.">
+        </label>
+        <label class="field"><span>Участок</span>
+          <select id="nu-section">${secOpts}</select>
+        </label>
+        <label class="field"><span>Роль</span>
+          <select id="nu-role">
+            <option value="operator">${ROLE_LABEL.operator}</option>
+            <option value="executor">${ROLE_LABEL.executor}</option>
+            <option value="admin">${ROLE_LABEL.admin}</option>
+          </select>
+        </label>
+        <button type="button" class="btn btn-primary" id="nu-create">${ic('plus')}Создать код входа и QR</button>
+        <div class="sheet-error" id="nu-error"></div>
+      </div>
+      ${nu ? `<div class="card form-grid" id="nu-result">
+        <div class="section-title">${ic('check', 'ic-sm')}Сотрудник: ${esc(nu.name)}</div>
+        <div class="hint">Код входа (личный ключ) — передайте сотруднику, он также войдёт по QR-коду или ссылке:</div>
+        <div class="key-row"><span class="key-val" id="nu-key">${esc(nu.key)}</span></div>
+        <div class="hint">Роль: ${esc(ROLE_LABEL[nu.role] || nu.role)}${nu.section ? ' · участок: ' + esc(nu.section) : ''}</div>
+        <canvas id="nu-qr" class="qc-qr"></canvas>
+        <div class="qc-link" id="nu-link">${esc(nu.link)}</div>
+        <button type="button" class="btn" id="nu-copy">${ic('clipboard')}Скопировать код входа</button>
+      </div>` : ''}
       ${body}
     </section>`;
     const rb = document.getElementById('users-refresh');
     if (rb) rb.addEventListener('click', () => { ui.users = { loading: false, error: '', users: null, keys: null }; loadUsers(); });
+    const nc = document.getElementById('nu-create');
+    if (nc) nc.addEventListener('click', createNewUser);
+    if (nu) {
+      const cp = document.getElementById('nu-copy');
+      if (cp) cp.addEventListener('click', () => copyText(nu.key, 'Код входа скопирован'));
+      drawQrToCanvas('nu-qr', nu.link, 'nu-error');
+    }
     wireUsersHandlers();
     if (!u.loading && !u.users) loadUsers();
+  }
+
+  /* «Новый сотрудник»: личный ключ (аккаунт) с именем и участком + QR-приглашение */
+  async function createNewUser() {
+    const err = document.getElementById('nu-error');
+    if (err) err.textContent = '';
+    const name = (document.getElementById('nu-name').value || '').trim();
+    const section = (document.getElementById('nu-section').value || '').trim();
+    const role = document.getElementById('nu-role').value || 'operator';
+    if (!name) { if (err) err.textContent = 'Укажите имя сотрудника'; return; }
+    const btn = document.getElementById('nu-create');
+    if (btn) btn.disabled = true;
+    try {
+      const res = await Sync.userCreate(name, section, role);
+      const cfg = Sync.getConfig();
+      const link = buildInviteLink({ url: cfg.url, key: res.key, name: name, section: section });
+      ui.newUser = { name: name, section: section, role: role, key: res.key, link: link };
+      ui.users = { loading: false, error: '', users: null, keys: null };
+      toast('Сотрудник создан: ' + name);
+      renderUsers();
+    } catch (e2) {
+      if (btn) btn.disabled = false;
+      if (err) err.textContent = 'Не удалось: ' + ((e2 && e2.message) ? e2.message : 'ошибка');
+    }
   }
 
   async function loadUsers() {
@@ -2294,19 +2421,22 @@
     const users = u.users || [];
     const cards = users.map((d) => {
       const role = d.role || '';
+      const own = d.deviceId === myId;
       const opt = (v) => `<option value="${v}"${role === v ? ' selected' : ''}>${ROLE_LABEL[v]}</option>`;
       return `<div class="card user-card${d.blocked ? ' blocked' : ''}" data-device="${esc(d.deviceId)}">
         <div class="user-head">
-          <div class="user-name">${esc(d.name || 'Без имени')}${d.deviceId === myId ? ' <span class="badge">это устройство</span>' : ''}</div>
+          <div class="user-name">${esc(d.name || 'Без имени')}${own ? ' <span class="badge">это устройство</span>' : ''}</div>
           <div class="user-role">${esc(ROLE_LABEL[role] || role || '—')}${d.pendingRole ? ' <span class="badge">новый ключ</span>' : ''}${d.blocked ? ' <span class="badge sev-high">отключено</span>' : ''}</div>
         </div>
         <div class="hint">${esc(d.section || 'участок не указан')} · ключ: ${esc(d.keyName || '—')}</div>
         <div class="hint">${esc(d.platform || '—')}${d.appVersion ? ' · v' + esc(d.appVersion) : ''} · был(а): ${esc(agoText(d.lastSeen))}</div>
-        <div class="user-actions">
+        ${own
+          ? '<div class="hint">Это ваше устройство — роль и блокировку меняют с другого устройства администратора. Сменить свой ключ можно в карточке аккаунта (кнопка роли в шапке).</div>'
+          : `<div class="user-actions">
           <select class="user-role-sel" data-role-sel>${opt('operator')}${opt('executor')}${opt('admin')}</select>
           <button type="button" class="btn" data-role-apply="${esc(d.deviceId)}">${ic('check')}Сменить роль</button>
           <button type="button" class="btn${d.blocked ? '' : ' btn-danger'}" data-block="${esc(d.deviceId)}" data-blocked="${d.blocked ? '1' : '0'}">${ic(d.blocked ? 'lock-open' : 'lock')}${d.blocked ? 'Разблокировать' : 'Отключить'}</button>
-        </div>
+        </div>`}
       </div>`;
     }).join('');
     const keys = (u.keys || []).map((k) => `<div class="key-row">

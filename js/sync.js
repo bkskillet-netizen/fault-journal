@@ -34,7 +34,9 @@
     not_configured: 'Скрипт не настроен: запустите функцию setup() в Google Apps Script',
     forbidden: 'Недостаточно прав для этого действия',
     device_blocked: 'Устройство отключено администратором',
-    device_not_found: 'Устройство не найдено в таблице'
+    device_not_found: 'Устройство не найдено в таблице',
+    self_action: 'Это ваше устройство — действие недоступно',
+    last_admin: 'Нельзя: это последнее устройство администратора'
   };
 
   /* Идентификатор устройства и профиль (те же ключи localStorage, что читает app.js) */
@@ -70,13 +72,31 @@
   }
 
   function setConfig(url, code) {
+    const prevCode = getConfig().code;
+    const nextCode = String(code || '').trim();
     lsSet(LS_URL, String(url || '').trim());
-    lsSet(LS_CODE, String(code || '').trim());
+    lsSet(LS_CODE, nextCode);
+    if (prevCode !== nextCode) {
+      /* другой ключ — прежние роль/имя/участок к нему не относятся: до первой
+         синхронизации не подставляем их из старого состояния */
+      const st = readState();
+      st.role = '';
+      st.name = '';
+      st.section = '';
+      st.skew = null;
+      writeState(st);
+    }
     emitStatus();
   }
 
   function clearConfig() {
     try { localStorage.removeItem(LS_URL); localStorage.removeItem(LS_CODE); } catch (e) { /* ignore */ }
+    const st = readState();
+    st.role = '';
+    st.name = '';
+    st.section = '';
+    st.skew = null;
+    writeState(st);
     emitStatus();
   }
 
@@ -159,7 +179,9 @@
       pending: pendingCount(),
       cursor: (typeof st.cursor === 'number') ? st.cursor : null,
       role: st.role || '',
-      name: st.name || ''
+      name: st.name || '',
+      section: st.section || '',
+      skew: (typeof st.skew === 'number') ? st.skew : null
     };
   }
 
@@ -385,7 +407,8 @@
     /* 3. Применяем данные таблицы (побеждает более поздний updatedAt) */
     const recv0 = await applyRemote(remoteAll);
     let rejected = await applyRejected(resp.rejected);
-    let keyInfo = { role: newRole0 || resp.role || '', name: resp.name || '' };
+    let keyInfo = { role: newRole0 || resp.role || '', name: resp.name || '', section: resp.section || '' };
+    let skew = (Number(resp.serverTime) || Date.now()) - Date.now();
 
     /* 4. Собираем локальные объекты, которых нет в таблице или которые новее */
     const remoteMap = {};
@@ -421,13 +444,14 @@
       recv += await applyRemote(resp2.changes || {});
       rejected += await applyRejected(resp2.rejected);
       const newRole2 = applyNewKey(resp2);
-      if (resp2.role) keyInfo = { role: newRole2 || resp2.role, name: resp2.name || '' };
+      if (resp2.role) keyInfo = { role: newRole2 || resp2.role, name: resp2.name || '', section: resp2.section || '' };
+      skew = (Number(resp2.serverTime) || Date.now()) - Date.now();
       cursor = Math.max(0, (Number(resp2.serverTime) || Date.now()) - OVERLAP_MS);
     }
 
     DB.clearDirtyAll();
     writeState({ cursor: cursor, lastAt: Date.now(), sent: sent, recv: recv, lastError: '',
-      role: keyInfo.role, name: keyInfo.name });
+      role: keyInfo.role, name: keyInfo.name, section: keyInfo.section, skew: skew });
     return { sent: sent, recv: recv, rejected: rejected, applied: recv + rejected };
   }
 
@@ -464,7 +488,10 @@
     const cursor = Math.max(0, (Number(resp.serverTime) || Date.now()) - OVERLAP_MS);
     const prev = readState();
     writeState({ cursor: cursor, lastAt: Date.now(), sent: sent, recv: recv, lastError: '',
-      role: newRole || resp.role || prev.role || '', name: resp.name || prev.name || '' });
+      role: newRole || resp.role || prev.role || '',
+      name: resp.name || prev.name || '',
+      section: resp.section || prev.section || '',
+      skew: (Number(resp.serverTime) || Date.now()) - Date.now() });
     return { sent: sent, recv: recv, rejected: rejected, applied: recv + rejected };
   }
 
@@ -475,13 +502,16 @@
     if (global.navigator && global.navigator.onLine === false) {
       throw new Error('Нет подключения к интернету');
     }
-    const payload = Object.assign({ v: 1, code: cfg.code, action: action }, params || {});
+    const payload = Object.assign({ v: 1, code: cfg.code, action: action, clientId: getDeviceId() }, params || {});
     const resp = await requestJson(cfg.url, payload);
     if (!resp || !resp.ok) throw serverError(resp);
     return resp;
   }
 
   function usersList() { return adminRequest('users_list', {}); }
+  function userCreate(name, section, role) {
+    return adminRequest('user_create', { name: String(name || ''), section: String(section || ''), role: String(role || '') });
+  }
   function userSetRole(deviceId, role) { return adminRequest('user_set_role', { deviceId: String(deviceId || ''), role: String(role || '') }); }
   function userSetBlocked(deviceId, blocked) { return adminRequest('user_set_blocked', { deviceId: String(deviceId || ''), blocked: !!blocked }); }
 
@@ -510,6 +540,10 @@
         lastSent = res.sent || 0;
         lastRecv = res.recv || 0;
         emitStatus();
+        if (res.rejected > 0) {
+          emitNotice('Сервер отклонил изменений: ' + res.rejected
+            + ' — недостаточно прав или на сервере более новая версия');
+        }
         if (res.applied > 0) await fireDataChanged();
         return res;
       } catch (err) {
@@ -566,7 +600,7 @@
     getStatus, onStatus, onData, onNotice,
     syncNow, start, pendingCount,
     getDeviceId, clientInfo,
-    usersList, userSetRole, userSetBlocked,
+    usersList, userCreate, userSetRole, userSetBlocked,
     /* для тестов */
     _requestJson: requestJson
   };

@@ -1868,6 +1868,7 @@
     sec.name = data.name;
     sec.code = data.code;
     sec.responsible = data.responsible;
+    sec.updatedAt = Date.now();
     await DB.put('sections', sec);
     if (oldName !== sec.name) {
       /* обновляем название участка в уже созданных записях журнала */
@@ -2007,6 +2008,7 @@
         c.sectionId = document.getElementById('ce-section').value;
         c.note = document.getElementById('ce-note').value.trim();
         c.qrToken = c.qrToken || genToken();
+        c.updatedAt = Date.now();
         await DB.put('cabinets', c);
         await propagateCabinetEdit(c, oldLocation);
         ui.cabinetEdit[id] = false;
@@ -2225,8 +2227,13 @@
     try {
       const res = await Sync.syncNow();
       if (res.rejected) {
-        toast('Синхронизировано; сервер отклонил изменений: ' + res.rejected
-          + ' — недостаточно прав или на сервере более новая версия');
+        let why = ' — недостаточно прав или на сервере более новая версия';
+        if (res.rejectedStale > 0 && !(res.rejectedForbidden > 0)) {
+          why = ' — на сервере более новая версия, данные обновлены (повторите правку)';
+        } else if (res.rejectedForbidden > 0 && !(res.rejectedStale > 0)) {
+          why = ' — недостаточно прав ключа';
+        }
+        toast('Синхронизировано; сервер отклонил изменений: ' + res.rejected + why);
       } else {
         toast('Синхронизировано: отправлено ' + res.sent + ', получено ' + res.recv);
       }
@@ -2787,9 +2794,9 @@
         + ', шкафов: ' + cabinets.length + ', записей: ' + records.length
         + '.\nЗаписи с совпадающими ID будут обновлены.';
       if (!confirm(msg)) return;
-      for (const s of sections) await DB.put('sections', s);
-      for (const c of cabinets) await DB.put('cabinets', c);
-      for (const r of records) await DB.put('records', r);
+      for (const s of sections) { s.updatedAt = Date.now(); await DB.put('sections', s); }
+      for (const c of cabinets) { c.updatedAt = Date.now(); await DB.put('cabinets', c); }
+      for (const r of records) { r.updatedAt = Date.now(); await DB.put('records', r); }
       await reloadAll();
       toast('Импорт выполнен');
       renderSummary();

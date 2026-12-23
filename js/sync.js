@@ -351,11 +351,12 @@
     return applied;
   }
 
-  /* Отклонённые сервером изменения (недостаточно прав ключа): возвращаем локальную
-     копию к серверному состоянию (или удаляем, если серверной записи нет). */
+  /* Отклонённые сервером изменения: возвращаем локальную копию к серверному состоянию
+     (или удаляем, если серверной записи нет). Возвращает счётчики по причинам:
+     total, forbidden (недостаточно прав ключа), stale (на сервере более новая версия). */
   async function applyRejected(list) {
-    if (!Array.isArray(list) || !list.length) return 0;
-    let n = 0;
+    const out = { total: 0, forbidden: 0, stale: 0 };
+    if (!Array.isArray(list) || !list.length) return out;
     for (const rej of list) {
       if (!rej || STORES.indexOf(rej.store) === -1 || rej.id == null) continue;
       if (rej.row && rej.row.id != null) {
@@ -370,9 +371,19 @@
       } else {
         await DB.delRaw(rej.store, rej.id);
       }
-      n++;
+      out.total++;
+      if (rej.reason === 'stale') out.stale++; else out.forbidden++;
     }
-    return n;
+    return out;
+  }
+
+  function addRejected(a, b) {
+    return { total: a.total + b.total, forbidden: a.forbidden + b.forbidden, stale: a.stale + b.stale };
+  }
+
+  /* Поля результата синхронизации: общий счётчик rejected + разбивка по причинам */
+  function rejectedFields(rej) {
+    return { rejected: rej.total, rejectedForbidden: rej.forbidden, rejectedStale: rej.stale };
   }
 
   /* Очистка «грязных» id, которые реально ушли (объект не изменился, пока шёл запрос) */
@@ -410,11 +421,11 @@
       for (const store of STORES) await DB.clearStore(store);
       DB.clearDirtyAll();
       const recvT = await applyRemote(remoteAll);
-      const rejectedT = await applyRejected(resp.rejected);
+      const rejT = await applyRejected(resp.rejected);
       const cursorT = Math.max(0, (Number(resp.serverTime) || Date.now()) - OVERLAP_MS);
       writeState({ cursor: cursorT, lastAt: Date.now(), sent: 0, recv: recvT, lastError: '',
         role: keyInfo.role, name: keyInfo.name, section: keyInfo.section, skew: skew });
-      return { sent: 0, recv: recvT, rejected: rejectedT, applied: recvT + rejectedT };
+      return Object.assign({ sent: 0, recv: recvT, applied: recvT + rejT.total }, rejectedFields(rejT));
     }
 
     /* таблица пустая: демо-данные убираем, локальные — заливаем */
@@ -425,7 +436,7 @@
       }
     }
     const recv0 = await applyRemote(remoteAll);
-    let rejected = await applyRejected(resp.rejected);
+    let rej = await applyRejected(resp.rejected);
     const changes = { sections: [], cabinets: [], records: [] };
     let sent = 0;
     for (const store of STORES) {
@@ -443,7 +454,7 @@
       const resp2 = await requestJson(cfg.url, { v: 1, code: cfg.code, since: cursor, changes: changes, client: clientInfo() });
       if (!resp2 || !resp2.ok) throw serverError(resp2);
       recv += await applyRemote(resp2.changes || {});
-      rejected += await applyRejected(resp2.rejected);
+      rej = addRejected(rej, await applyRejected(resp2.rejected));
       const newRole2 = applyNewKey(resp2);
       if (resp2.role) keyInfo = { role: newRole2 || resp2.role, name: resp2.name || '', section: resp2.section || '' };
       skew = (Number(resp2.serverTime) || Date.now()) - Date.now();
@@ -453,7 +464,7 @@
     DB.clearDirtyAll();
     writeState({ cursor: cursor, lastAt: Date.now(), sent: sent, recv: recv, lastError: '',
       role: keyInfo.role, name: keyInfo.name, section: keyInfo.section, skew: skew });
-    return { sent: sent, recv: recv, rejected: rejected, applied: recv + rejected };
+    return Object.assign({ sent: sent, recv: recv, applied: recv + rej.total }, rejectedFields(rej));
   }
 
   /* ---------- Обычная синхронизация (по курсору) ---------- */
@@ -484,7 +495,7 @@
 
     await clearPushed(snapshots);
     const recv = await applyRemote(resp.changes || {});
-    const rejected = await applyRejected(resp.rejected);
+    const rej = await applyRejected(resp.rejected);
     const newRole = applyNewKey(resp);
     const cursor = Math.max(0, (Number(resp.serverTime) || Date.now()) - OVERLAP_MS);
     const prev = readState();
@@ -493,7 +504,7 @@
       name: resp.name || prev.name || '',
       section: resp.section || prev.section || '',
       skew: (Number(resp.serverTime) || Date.now()) - Date.now() });
-    return { sent: sent, recv: recv, rejected: rejected, applied: recv + rejected };
+    return Object.assign({ sent: sent, recv: recv, applied: recv + rej.total }, rejectedFields(rej));
   }
 
   /* ---------- Действия администратора (лист _devices, _keys) ---------- */
@@ -560,8 +571,13 @@
         lastRecv = res.recv || 0;
         emitStatus();
         if (res.rejected > 0) {
+          const why = [];
+          if (res.rejectedForbidden > 0) why.push('недостаточно прав ключа: ' + res.rejectedForbidden);
+          if (res.rejectedStale > 0) {
+            why.push('на сервере более новая версия: ' + res.rejectedStale + ' — данные обновлены, повторите правку');
+          }
           emitNotice('Сервер отклонил изменений: ' + res.rejected
-            + ' — недостаточно прав или на сервере более новая версия');
+            + (why.length ? ' (' + why.join('; ') + ')' : ''));
         }
         if (res.applied > 0) await fireDataChanged();
         return res;
